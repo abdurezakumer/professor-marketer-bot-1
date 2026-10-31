@@ -1,0 +1,2 @@
+"""Persistent scheduled publishing worker."""
+
