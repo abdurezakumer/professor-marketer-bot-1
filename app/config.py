@@ -41,6 +41,7 @@ class Settings(BaseSettings):
     telegram_webapp_url: str = ""
     web_host: str = "127.0.0.1"
     web_port: int = Field(default=8765, ge=1024, le=65535)
+    enable_local_admin_server: bool = True
 
     default_ai_provider: Literal["gemini", "openai", "deepseek"] = "gemini"
     default_ai_model_id: str = "gemini-3.8-flash"

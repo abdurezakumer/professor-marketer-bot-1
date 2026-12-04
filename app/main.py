@@ -49,7 +49,7 @@ async def _ensure_bot_identity(application: Application) -> None:
 async def post_init(application: Application) -> None:
     await _ensure_bot_identity(application)
     services = application.bot_data["services"]
-    if not services.get("web_server"):
+    if services["config"].enable_local_admin_server and not services.get("web_server"):
         web_server, web_thread = start_admin_server(services["config"], services)
         services["web_server"] = web_server
         services["web_thread"] = web_thread
@@ -173,9 +173,12 @@ def build_application() -> Application:
 def main() -> None:
     application = build_application()
     services = application.bot_data["services"]
-    web_server, web_thread = start_admin_server(services["config"], services)
-    services["web_server"] = web_server
-    services["web_thread"] = web_thread
+    if services["config"].enable_local_admin_server:
+        web_server, web_thread = start_admin_server(services["config"], services)
+        services["web_server"] = web_server
+        services["web_thread"] = web_thread
+    else:
+        logger.info("Local admin HTTP server is disabled for this bot runtime")
     try:
         application.run_polling(
             allowed_updates=Update.ALL_TYPES,

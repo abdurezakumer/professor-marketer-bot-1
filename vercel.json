@@ -6,6 +6,16 @@
       "regions": ["lhr1"]
     }
   },
+  "daemons": {
+    "telegram-bot": {
+      "root": ".",
+      "entrypoint": "Dockerfile.vercel",
+      "command": ["python", "-m", "app.main"],
+      "instances": {
+        "lhr1": 1
+      }
+    }
+  },
   "rewrites": [
     {
       "source": "/(.*)",
