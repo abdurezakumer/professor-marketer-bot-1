@@ -231,5 +231,3 @@ revoke all on function public.decide_system_coin_topup(uuid,bigint,text,text) fr
 grant execute on function public.submit_system_coin_topup_receipt(bigint,numeric,text,text,text,text,text,uuid) to service_role;
 grant execute on function public.record_system_coin_topup_verification(uuid,text,text,text,boolean,boolean,numeric,text,timestamptz,text,text,text,text,text,numeric,integer) to service_role;
 grant execute on function public.decide_system_coin_topup(uuid,bigint,text,text) to service_role;
-
-\n

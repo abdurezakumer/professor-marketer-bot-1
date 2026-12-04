@@ -383,5 +383,3 @@ class DirectReceiptVerifier:
         if not receipt.get("payer_name") or not receipt.get("receiver_name"):
             return False
         return True
-
-\n
