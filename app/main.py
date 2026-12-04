@@ -10,6 +10,7 @@ from telegram.ext import AIORateLimiter
 
 from app.ai.content_generator import ContentGenerator
 from app.ai.registry import ProviderRegistry
+from app.academic_projects import AcademicProjectRepository
 from app.config import get_settings
 from app.crm import CRMRepository
 from app.crm.worker import CRMFollowupWorker
@@ -22,6 +23,7 @@ from app.referrals import ReferralService
 from app.referrals.worker import ReferralLifecycleWorker
 from app.telegram.handlers import register_handlers
 from app.telegram.access import TelegramAccess
+from app.wallet import SystemCoinWalletService
 from app.webadmin import start_admin_server, stop_admin_server
 
 logger = logging.getLogger(__name__)
@@ -68,14 +70,17 @@ async def post_init(application: Application) -> None:
         BotCommand("crm", "Open the private CRM administrator menu"),
         BotCommand("preferences", "Manage optional messages"),
         BotCommand("health", "Admin system health check"),
+        BotCommand("projects", "Open your academic projects"),
+        BotCommand("staffprojects", "Open projects assigned to you"),
     ])
     worker = PublishingWorker(services["config"], services["content"], application.bot)
     services["worker"] = worker
     services["worker_task"] = application.create_task(worker.run(), name="persistent-publishing-worker")
     try:
+        await services["referrals"].ensure_service_commission_campaign()
         await services["referrals"].active_campaigns()
     except Exception:
-        logger.warning("Phase 2 referral migration is not available; campaign lifecycle processing is disabled", exc_info=True)
+        logger.warning("Automatic referral commission is unavailable; referral campaign processing is disabled", exc_info=True)
     else:
         referral_worker = ReferralLifecycleWorker(services["config"], services["referrals"], application.bot)
         services["referral_worker"] = referral_worker
@@ -148,6 +153,8 @@ def build_application() -> Application:
         "analytics": AnalyticsRepository(db),
         "referrals": ReferralService(db, config),
         "crm": CRMRepository(db),
+        "academic_projects": AcademicProjectRepository(db),
+        "wallet": SystemCoinWalletService(db, config),
         "channel_access": TelegramAccess(config, db),
     }
     application = (

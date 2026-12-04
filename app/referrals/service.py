@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 from app.config import Settings
 from app.database.client import SupabaseDatabase, result_one, result_rows
+from app.i18n import set_cached_language, translate
 from app.referrals.models import ReferralCampaignDraft, VerifiedPaymentEvent
 from app.referrals.payout_crypto import decrypt_payout_details, encrypt_payout_details, mask_payout_details
 
@@ -27,7 +28,13 @@ class ReferralService:
         if not self.notification_sender:
             return
         try:
-            await self.notification_sender(telegram_user_id, message)
+            try:
+                language_code = await self.db.rpc("crm_get_language", {"p_telegram_user_id": telegram_user_id})
+                language_code = "am" if getattr(language_code, "data", None) == "am" else "en"
+                set_cached_language(telegram_user_id, language_code)
+            except Exception:
+                pass
+            await self.notification_sender(telegram_user_id, translate(message, telegram_user_id))
         except Exception:
             logger.exception("Referral event notification failed", extra={"telegram_user_id": telegram_user_id})
 
@@ -134,11 +141,21 @@ class ReferralService:
             self.db.client.table("referral_campaigns").select(
                 "id,name,description,objective,reward_type,reward_amount,reward_percentage,currency,currency_minor_units,"
                 "minimum_qualifying_amount,maximum_reward_per_order,minimum_withdrawal_amount,eligible_services,"
-                "target_audience,landing_message,campaign_start_at,campaign_end_at,attribution_window_days,new_customer_only,terms"
+                "target_audience,landing_message,campaign_start_at,campaign_end_at,attribution_window_days,new_customer_only,terms,system_campaign_key"
             ).eq("status", "ACTIVE").lte("campaign_start_at", now).gt("campaign_end_at", now)
             .order("campaign_end_at")
         )
         return result_rows(result)
+
+    async def ensure_service_commission_campaign(self) -> dict[str, Any]:
+        percentage = Decimal(str(self.config.referral_service_commission_percentage))
+        if percentage > Decimal(str(self.config.max_referral_reward_percentage)):
+            raise ValueError("REFERRAL_SERVICE_COMMISSION_PERCENTAGE exceeds MAX_REFERRAL_REWARD_PERCENTAGE.")
+        return result_one(await self.db.rpc("ensure_referral_service_commission_campaign", {
+            "p_reward_percentage": str(percentage),
+            "p_currency": self.config.default_referral_currency,
+            "p_minimum_withdrawal_amount": str(self.config.referral_service_commission_minimum_withdrawal),
+        })) or {}
 
     async def accept_campaign_terms(self, telegram_user_id: int, campaign_id: UUID) -> dict[str, Any]:
         code = secrets.token_hex(8).upper()
@@ -173,7 +190,27 @@ class ReferralService:
         ))
 
     async def dashboard(self, telegram_user_id: int) -> list[dict[str, Any]]:
+        await self.ensure_service_commission_participant(telegram_user_id)
         return result_rows(await self.db.rpc("referral_participant_dashboard", {"p_telegram_user_id": telegram_user_id}))
+
+    async def ensure_service_commission_participant(self, telegram_user_id: int) -> dict[str, Any] | None:
+        """Provision the evergreen service referral link automatically for each active bot user."""
+        campaigns = await self.active_campaigns()
+        campaign = next((row for row in campaigns if row.get("system_campaign_key") == "service_commission_1y"), None)
+        if not campaign:
+            return None
+        campaign_id = UUID(str(campaign["id"]))
+        participant = await self.participant_for_user(telegram_user_id, campaign_id)
+        if participant:
+            return participant
+        try:
+            return await self.accept_campaign_terms(telegram_user_id, campaign_id)
+        except Exception:
+            # A simultaneous dashboard open may have created the unique participant first.
+            participant = await self.participant_for_user(telegram_user_id, campaign_id)
+            if participant:
+                return participant
+            raise
 
     async def referral_history(self, telegram_user_id: int, page: int = 0, page_size: int = 8) -> list[dict[str, Any]]:
         participants = result_rows(await self.db.execute(
@@ -359,20 +396,36 @@ class ReferralService:
             "p_risk_review_enabled": self.config.referral_risk_review_enabled,
         }))
         result = row or {"outcome": "NO_REWARD"}
+        await self._notify_payment_reward(result)
+        return result
+
+    async def confirm_academic_project_payment(self, project_id: UUID, admin_id: int) -> dict[str, Any]:
+        """Atomically confirm an admin-verified project payment and process its referral commission."""
+        row = result_one(await self.db.rpc("academic_project_confirm_payment", {
+            "p_project": str(project_id),
+            "p_admin": admin_id,
+            "p_max_reward_percentage": str(self.config.max_referral_reward_percentage),
+            "p_risk_review_enabled": self.config.referral_risk_review_enabled,
+        }))
+        if not row or not isinstance(row.get("project"), dict):
+            raise RuntimeError("The database did not return the paid academic project.")
+        await self._notify_payment_reward(row.get("commission") or {})
+        return row["project"]
+
+    async def _notify_payment_reward(self, result: dict[str, Any]) -> None:
         outcome = result.get("outcome")
         referrer_id = result.get("referrer_telegram_user_id")
         reward_text = f"{result.get('reward_amount')} {result.get('currency')}"
         if referrer_id and outcome == "AVAILABLE":
-            await self._notify(referrer_id, f"A verified qualifying referral payment was recorded. Your reward of {reward_text} is available in your dashboard.")
+            await self._notify(referrer_id, f"A referred customer paid for a service. You earned {reward_text}; it is available in your referral dashboard.")
         elif referrer_id and outcome == "PENDING_APPROVAL":
-            await self._notify(referrer_id, f"A verified qualifying referral payment was recorded. Your {reward_text} reward is awaiting administrator approval.")
+            await self._notify(referrer_id, f"A referred customer paid for a service. Your {reward_text} reward is awaiting administrator approval.")
             for admin_id in self.config.admin_ids:
                 await self._notify(admin_id, f"Referral reward {reward_text} is awaiting administrator approval. Reward ID: {result.get('reward_id')}.")
         elif referrer_id and outcome == "PENDING_VALIDATION":
-            await self._notify(referrer_id, "A qualifying referral payment was received. The reward is held for an additional activity review.")
+            await self._notify(referrer_id, "A referred customer payment was recorded. The commission is held for an additional activity review.")
             for admin_id in self.config.admin_ids:
                 await self._notify(admin_id, f"Referral reward requires risk review. Reward ID: {result.get('reward_id')}.")
-        return result
 
     async def on_payment_refunded(self, payment_id: str, refund_id: str, amount: Decimal, admin_or_service_actor: int) -> dict[str, Any]:
         if amount <= 0:

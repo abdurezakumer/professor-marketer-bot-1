@@ -6,12 +6,14 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from html import escape
 from typing import Any
+from urllib.parse import urlencode
 from uuid import UUID, uuid4
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 
+from app.i18n import get_cached_language, reply_localized, translate, translate_markup
 from app.referrals.models import ReferralCampaignDraft
 from app.referrals.payout_crypto import encrypt_payout_details, mask_payout_details
 from app.security import require_admin
@@ -69,6 +71,9 @@ def _back() -> list[InlineKeyboardButton]:
 
 
 async def _show(update: Update, text: str, keyboard: InlineKeyboardMarkup | None = None) -> None:
+    user_id = update.effective_user.id if update.effective_user else None
+    text = translate(text, user_id)
+    keyboard = translate_markup(keyboard, user_id)
     query = update.callback_query
     if query:
         await query.edit_message_text(text, reply_markup=keyboard, parse_mode="HTML", disable_web_page_preview=True)
@@ -79,10 +84,13 @@ async def _show(update: Update, text: str, keyboard: InlineKeyboardMarkup | None
 async def _send_full_terms(update: Update, label: str, terms: str) -> None:
     message = update.callback_query.message if update.callback_query else update.effective_message
     if message:
-        await message.reply_text(f"{label}\n{terms}", parse_mode=None, disable_web_page_preview=True)
+        user_id = update.effective_user.id if update.effective_user else None
+        await message.reply_text(translate(f"{label}\n{terms}", user_id), parse_mode=None, disable_web_page_preview=True)
 
 
 def _display_campaign_reward(campaign: dict[str, Any]) -> str:
+    if campaign.get("system_campaign_key") == "service_commission_1y":
+        return f"{escape(str(campaign.get('reward_percentage')))}% of each verified service payment for 1 year after referral"
     if campaign.get("reward_type") == "PERCENTAGE":
         return f"{escape(str(campaign.get('reward_percentage')))}% of verified qualifying payment"
     return f"{escape(str(campaign.get('reward_amount')))} {escape(str(campaign.get('currency')))} per qualifying customer"
@@ -103,7 +111,7 @@ async def referral_admin_command(update: Update, context: ContextTypes.DEFAULT_T
     if not await require_admin(update, _services(context)["config"].admin_ids):
         return
     if update.effective_chat.type != "private":
-        await update.effective_message.reply_text("For privacy, open the bot in a private chat to manage referral campaigns.")
+        await reply_localized(update.effective_message, "For privacy, open the bot in a private chat to manage referral campaigns.", update.effective_user.id if update.effective_user else None)
         return
     await _show(update, "<b>Referral Management</b>\nCampaigns use verified payment events. A bot start alone never issues a reward.", _admin_home_keyboard())
 
@@ -123,20 +131,9 @@ async def start_referrals_command(update: Update, context: ContextTypes.DEFAULT_
                 return
         except TelegramError:
             pass
-        await update.effective_message.reply_text("Open a private chat with this bot to view or manage your referral information.")
+        await reply_localized(update.effective_message, "Open a private chat with this bot to view or manage your referral information.", update.effective_user.id if update.effective_user else None)
         return
-    try:
-        campaigns = await _services(context)["referrals"].active_campaigns()
-    except Exception:
-        logger.exception("Unable to load referral campaigns")
-        campaigns = []
-    rows = [[_button("My referral dashboard", "ref:home")]]
-    for campaign in campaigns[:8]:
-        rows.append([_button(f"Learn about {campaign['name'][:35]}", f"ref:join:{campaign['id']}")])
-    await update.effective_message.reply_text(
-        "<b>Student Referral Program</b>\nParticipation is optional. Rewards are considered only after a trusted backend confirms an eligible paid order.",
-        reply_markup=InlineKeyboardMarkup(rows), parse_mode="HTML", disable_web_page_preview=True,
-    )
+    await _show_customer_dashboard(update, context)
 
 
 async def _show_customer_dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -147,8 +144,8 @@ async def _show_customer_dashboard(update: Update, context: ContextTypes.DEFAULT
     if not rows:
         active = await _services(context)["referrals"].active_campaigns()
         keyboard_rows = [[_button(f"View {campaign['name'][:35]}", f"ref:join:{campaign['id']}")] for campaign in active[:8]]
-        keyboard_rows.append([_button("Referral rules", "ref:rules")])
-        await _show(update, "You have not joined a referral campaign. Join one to accept its terms and receive a campaign-specific link.", InlineKeyboardMarkup(keyboard_rows))
+        keyboard_rows.append([_button("Referral rules", "ref:rules"), _button("Main Dashboard", "user:main")])
+        await _show(update, "<b>Referral Program</b>\nThe automatic service referral campaign is not available right now. Try again shortly or review the referral rules.", InlineKeyboardMarkup(keyboard_rows))
         return
     try:
         bot = await context.bot.get_me()
@@ -156,7 +153,10 @@ async def _show_customer_dashboard(update: Update, context: ContextTypes.DEFAULT
     except TelegramError:
         username = None
     keyboard_rows: list[list[InlineKeyboardButton]] = []
-    blocks = ["<b>My Referral Dashboard</b>"]
+    blocks = [
+        "<b>Referral Dashboard</b>",
+        "Your service referral link is ready automatically. Share it any day; eligible verified service payments from each referred customer can earn commission for 365 days after their first valid referral.",
+    ]
     for row in rows[:6]:
         campaign_name = row.get("campaign_name") or "Referral campaign"
         blocks.append(
@@ -167,14 +167,29 @@ async def _show_customer_dashboard(update: Update, context: ContextTypes.DEFAULT
             f"Available: {row.get('available_balance', 0)} · Reserved: {row.get('reserved_balance', 0)} · Paid: {row.get('total_paid', 0)}"
         )
         if username:
-            url = f"https://t.me/{username}?start=ref_{row['referral_code']}"
-            keyboard_rows.append([InlineKeyboardButton(f"Share {campaign_name[:28]}", url=url)])
+            referral_link = f"https://t.me/{username}?start=ref_{row['referral_code']}"
+            share_text = (
+                "የአካዳሚክ አገልግሎቶችን ለማየት ይህን ቦት ይክፈቱ፦"
+                if get_cached_language(user.id) == "am"
+                else "Open this bot to explore academic services:"
+            )
+            share_url = "https://t.me/share/url?" + urlencode({"url": referral_link, "text": share_text})
+            keyboard_rows.append([InlineKeyboardButton(f"Share {campaign_name[:28]}", url=share_url)])
     if not username:
         blocks.append("\nThe bot username is unavailable, so referral links cannot be assembled yet.")
+    active_campaigns = await _services(context)["referrals"].active_campaigns()
+    joined_campaign_ids = {str(row.get("campaign_id")) for row in rows}
+    available_campaigns = [campaign for campaign in active_campaigns if str(campaign.get("id")) not in joined_campaign_ids]
+    if available_campaigns:
+        blocks.append("\n<b>Campaigns you can join</b>")
+        for campaign in available_campaigns[:6]:
+            blocks.append(f"• {escape(str(campaign['name']))} · {_display_campaign_reward(campaign)}")
+            keyboard_rows.append([_button(f"Join {campaign['name'][:35]}", f"ref:join:{campaign['id']}")])
     keyboard_rows.extend([
         [_button("Referral History", "ref:history:0"), _button("Reward History", "ref:rewards:0")],
         [_button("Request Withdrawal", "ref:withdraw-menu")],
         [_button("Referral Rules", "ref:rules")],
+        [_button("Main Dashboard", "user:main")],
     ])
     await _show(update, "\n".join(blocks), InlineKeyboardMarkup(keyboard_rows))
 
@@ -715,26 +730,26 @@ async def _withdrawal_amount_input(update: Update, context: ContextTypes.DEFAULT
         if amount <= 0:
             raise ValueError
     except (InvalidOperation, ValueError):
-        await update.effective_message.reply_text("Send a positive decimal amount, for example 250.00.")
+        await reply_localized(update.effective_message, "Send a positive decimal amount, for example 250.00.", update.effective_user.id if update.effective_user else None)
         return
     row = action["dashboard"]
     available = Decimal(str(row.get("available_balance") or 0))
     minimum = Decimal(str(row.get("minimum_withdrawal_amount") or 0))
     if amount < minimum or amount > available:
-        await update.effective_message.reply_text(f"Enter an amount from {minimum} to {available} {row['currency']}.")
+        await reply_localized(update.effective_message, f"Enter an amount from {minimum} to {available} {row['currency']}.", update.effective_user.id if update.effective_user else None)
         return
     action.update({"amount": str(amount), "kind": "referral_withdrawal_details", "idempotency_key": str(uuid4())})
     context.user_data["pending_action"] = action
-    await update.effective_message.reply_text("Send `payment method | account or phone details`. Do not send a PIN, password, or authorization code. Details are encrypted before they are saved.", parse_mode="Markdown")
+    await reply_localized(update.effective_message, "Send `payment method | account or phone details`. Do not send a PIN, password, or authorization code. Details are encrypted before they are saved.", update.effective_user.id if update.effective_user else None, parse_mode="Markdown")
 
 
 async def _withdrawal_details_input(update: Update, context: ContextTypes.DEFAULT_TYPE, action: dict[str, Any], raw: str) -> None:
     if update.effective_chat.type != "private":
-        await update.effective_message.reply_text("For privacy, submit payout details in a private chat with this bot.")
+        await reply_localized(update.effective_message, "For privacy, submit payout details in a private chat with this bot.", update.effective_user.id if update.effective_user else None)
         return
     parts = raw.split("|", 1)
     if len(parts) != 2 or not parts[0].strip():
-        await update.effective_message.reply_text("Use `payment method | account or phone details`.", parse_mode="Markdown")
+        await reply_localized(update.effective_message, "Use `payment method | account or phone details`.", update.effective_user.id if update.effective_user else None, parse_mode="Markdown")
         return
     try:
         ciphertext = encrypt_payout_details(parts[1], _services(context)["config"].referral_payout_encryption_key.get_secret_value() or None)
@@ -750,8 +765,9 @@ async def _withdrawal_details_input(update: Update, context: ContextTypes.DEFAUL
     action["payout_ciphertext"] = ciphertext
     action["payout_masked"] = mask_payout_details(parts[1])
     context.user_data["pending_action"] = action
-    await update.effective_message.reply_text(
+    await reply_localized(update.effective_message,
         f"Confirm a request for {action['amount']} {action['dashboard']['currency']} via {escape(action['payout_method'])} ({escape(action['payout_masked'])})? Funds are reserved only after confirmation.",
+        update.effective_user.id if update.effective_user else None,
         reply_markup=InlineKeyboardMarkup([[_button("Confirm request", "ref:withdraw-confirm"), _button("Cancel", "ref:withdraw-cancel")]]),
         parse_mode="HTML",
     )
@@ -797,9 +813,11 @@ async def referral_customer_callback(update: Update, context: ContextTypes.DEFAU
     if not query or not update.effective_user:
         return
     if update.effective_chat.type != "private":
-        await query.answer("Open a private chat with the bot to view referral details.", show_alert=True)
+        await query.answer(translate("Open a private chat with the bot to view referral details.", update.effective_user.id), show_alert=True)
         return
     await query.answer()
+    context.user_data.pop("customer_dashboard_pending", None)
+    context.user_data.pop("wallet_pending", None)
     data = query.data or ""
     try:
         if data == "ref:home":

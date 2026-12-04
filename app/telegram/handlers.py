@@ -1,19 +1,22 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import json
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from html import escape
 from typing import Any
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters
 
 from app.ai.schemas import GenerationRequest, StructuredContent
+from app.i18n import load_user_language, reply_localized, set_cached_language, translate, translate_markup
 from app.marketing.analytics import format_analytics_report, period_range
 from app.marketing.formatter import format_content
 from app.marketing.reviewer import ContentReviewer
@@ -49,6 +52,9 @@ def _admin_id(update: Update) -> int:
 
 
 async def _present(update: Update, text: str, keyboard: InlineKeyboardMarkup | None = None, *, parse_mode: str | None = "HTML") -> None:
+    user_id = update.effective_user.id if update.effective_user else None
+    text = translate(text, user_id)
+    keyboard = translate_markup(keyboard, user_id)
     query = update.callback_query
     if query:
         try:
@@ -74,10 +80,99 @@ def _main_keyboard() -> InlineKeyboardMarkup:
         [_button("Published Posts", "mkt:published:0"), _button("Marketing Strategy", "mkt:strategy")],
         [_button("Analytics and Reports", "mkt:analytics"), _button("System Status", "mkt:status")],
         [_button("Required Channels", "channel:admin")],
-        [_button("Referral Management", "refadmin:home")],
+        [_button("Coin Top-Ups", "walletadmin:home"), _button("Referral", "refadmin:home")],
         [_button("CRM & Customers", "crma:home")],
+        [_button("📋 Academic Projects", "project:admin:list")],
     ]
     return InlineKeyboardMarkup(rows)
+
+
+def _admin_dashboard_keyboard(config: Any) -> InlineKeyboardMarkup:
+    rows = [list(row) for row in _main_keyboard().inline_keyboard]
+    if config.telegram_webapp_url:
+        rows.insert(0, [InlineKeyboardButton("Open Admin Mini App", web_app=WebAppInfo(url=config.telegram_webapp_url))])
+    return InlineKeyboardMarkup(rows)
+
+
+def _customer_dashboard_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [_button("💼 Wallet", "wallet:home"), _button("✍️ Start Writing", "user:write")],
+        [_button("📁 My Files", "user:files"), _button("👥 Referrals", "ref:home")],
+        [_button("⚙️ Settings", "crm:prefs"), _button("🆘 Help & Support", "user:help")],
+    ])
+
+
+async def _customer_referral_rows(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> list[dict[str, Any]] | None:
+    try:
+        return await _services(context)["referrals"].dashboard(user_id)
+    except Exception as exc:
+        logger.warning("Unable to load customer referral balance", extra={"error_type": type(exc).__name__})
+        return None
+
+
+def _customer_balance_summary(rows: list[dict[str, Any]] | None, config: Any) -> tuple[str, int | None]:
+    if rows is None:
+        return "unavailable", None
+    balances: dict[str, Decimal] = {}
+    referral_count = 0
+    for row in rows:
+        currency = str(row.get("currency") or config.default_referral_currency).upper()
+        try:
+            balances[currency] = balances.get(currency, Decimal("0")) + Decimal(str(row.get("available_balance") or 0))
+        except (InvalidOperation, ValueError):
+            logger.warning("Invalid referral balance returned for customer dashboard")
+        try:
+            referral_count += int(row.get("total_referrals") or 0)
+        except (TypeError, ValueError):
+            pass
+    if not balances:
+        balances[config.default_referral_currency] = Decimal("0")
+    balance_text = " · ".join(f"{amount:.2f} {currency}" for currency, amount in sorted(balances.items()))
+    return balance_text, referral_count
+
+
+async def _customer_dashboard_text(
+    context: ContextTypes.DEFAULT_TYPE,
+    user: Any,
+    welcome_text: str = "",
+) -> str:
+    config = _services(context)["config"]
+    referral_rows = await _customer_referral_rows(context, user.id)
+    _, referral_count = _customer_balance_summary(referral_rows, config)
+    try:
+        balance = f"{await _services(context)['wallet'].balance(user.id):.2f} system coins"
+    except Exception as exc:
+        logger.warning("Unable to load customer system coin balance", extra={"error_type": type(exc).__name__})
+        balance = "unavailable"
+    name = str(getattr(user, "first_name", "") or getattr(user, "full_name", "") or "there")
+    name = " ".join(name.split())[:80]
+    referrals = str(referral_count) if referral_count is not None else "unavailable"
+    lines = [f"Hi, {name}!", f"🪙 System coin balance: {balance}", f"👥 Referrals: {referrals}"]
+    if welcome_text:
+        lines.extend(["", welcome_text])
+    lines.extend(["", "Choose an option below."])
+    return "\n".join(lines)
+
+
+async def _present_start_dashboard(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    text: str,
+    keyboard: InlineKeyboardMarkup,
+) -> None:
+    existing = context.user_data.get("required_join_message")
+    if existing and not update.callback_query:
+        try:
+            await context.bot.edit_message_text(
+                chat_id=existing[0], message_id=existing[1], text=text,
+                reply_markup=keyboard, parse_mode=None, disable_web_page_preview=True,
+            )
+            context.user_data.pop("required_join_message", None)
+            return
+        except TelegramError as exc:
+            logger.info("Unable to replace the automatic channel join screen", extra={"error_type": type(exc).__name__})
+    context.user_data.pop("required_join_message", None)
+    await _present(update, text, keyboard, parse_mode=None)
 
 
 def _back() -> list[InlineKeyboardButton]:
@@ -143,9 +238,14 @@ async def _complete_start(update: Update, context: ContextTypes.DEFAULT_TYPE, st
                     except Exception:
                         logger.exception("Unable to load the referral campaign welcome message")
                     try:
+                        referrer_id = int(referral_result["referrer_telegram_user_id"])
+                        try:
+                            set_cached_language(referrer_id, await _services(context)["crm"].language(referrer_id))
+                        except Exception:
+                            pass
                         await context.bot.send_message(
-                            chat_id=referral_result["referrer_telegram_user_id"],
-                            text="A new bot start was recorded through your referral link. A reward is considered only after a verified qualifying payment.",
+                            chat_id=referrer_id,
+                            text=translate("A new bot start was recorded through your referral link. A reward is considered only after a verified qualifying payment.", referrer_id),
                         )
                     except TelegramError:
                         logger.info("Referral participant could not be notified about a new attribution")
@@ -157,38 +257,180 @@ async def _complete_start(update: Update, context: ContextTypes.DEFAULT_TYPE, st
             )
         except Exception as exc:
             logger.warning("CRM customer capture unavailable", extra={"error_type": type(exc).__name__})
-    referral_keyboard = None
-    if update.effective_chat and update.effective_chat.type == "private":
-        referral_keyboard = InlineKeyboardMarkup([
-            [_button("Earn Rewards", "ref:home")],
-            [_button("Manage message preferences", "crm:prefs")],
-        ])
-    await _present(update, welcome_text, referral_keyboard, parse_mode=None)
+    chat = update.effective_chat
+    config = _services(context)["config"]
+    if user and chat and chat.type == "private" and user.id in config.admin_ids:
+        dashboard_text = f"{welcome_text}\n\nAdmin Dashboard\nChoose a section below."
+        if not config.telegram_webapp_url:
+            dashboard_text += "\n\nThe Admin Mini App button is unavailable until a public HTTPS URL is configured."
+        await _present_start_dashboard(update, context, dashboard_text, _admin_dashboard_keyboard(config))
+    elif chat and chat.type == "private":
+        dashboard_text = await _customer_dashboard_text(context, user, welcome_text) if user else "Main Dashboard"
+        await _present_start_dashboard(update, context, dashboard_text, _customer_dashboard_keyboard())
+    else:
+        await _present(update, welcome_text, parse_mode=None)
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data.pop("customer_dashboard_pending", None)
+    context.user_data.pop("academic_project_pending", None)
+    context.user_data.pop("wallet_pending", None)
     await _complete_start(update, context, await _take_start_parameter(update, context))
 
 
-async def _channel_membership(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> tuple[list[dict[str, Any]], bool]:
+async def user_dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user = update.effective_user
+    if not query or not user:
+        return
+    if not update.effective_chat or update.effective_chat.type != "private":
+        await query.answer(translate("Open the bot in a private chat to use your dashboard.", user.id), show_alert=True)
+        return
+
+    await query.answer()
+    data = query.data or ""
+    context.user_data.pop("academic_project_pending", None)
+    if data != "user:wallet":
+        context.user_data.pop("wallet_pending", None)
+    if data == "user:main":
+        context.user_data.pop("customer_dashboard_pending", None)
+        await _present(update, await _customer_dashboard_text(context, user), _customer_dashboard_keyboard(), parse_mode=None)
+    elif data == "user:wallet":
+        context.user_data.pop("customer_dashboard_pending", None)
+        context.user_data.pop("wallet_pending", None)
+        from app.wallet.telegram import show_user_wallet
+
+        await show_user_wallet(update, context)
+    elif data == "user:write":
+        from app.academic_projects.telegram import start_project_types
+
+        await start_project_types(update, context)
+    elif data == "user:files":
+        context.user_data.pop("customer_dashboard_pending", None)
+        from app.academic_projects.telegram import show_user_projects
+
+        await show_user_projects(update, context)
+    elif data == "user:help":
+        context.user_data.pop("customer_dashboard_pending", None)
+        await _present(
+            update,
+            "<b>🆘 Help &amp; Support</b>\nChoose Message Support to send a question to the support team. For referral balances and campaign terms, open Referrals.",
+            InlineKeyboardMarkup([[_button("Message Support", "user:support"), _button("Referrals", "ref:home")], [_button("Main Dashboard", "user:main")]]),
+        )
+    elif data in {"user:support", "user:cancel"}:
+        if data == "user:cancel":
+            context.user_data.pop("customer_dashboard_pending", None)
+            await _present(update, await _customer_dashboard_text(context, user), _customer_dashboard_keyboard(), parse_mode=None)
+        else:
+            context.user_data["customer_dashboard_pending"] = "support_request"
+            await _present(
+                update,
+                "Send your support question in one message (2–1,500 characters). It will be shared privately with the bot's configured administrators.",
+                InlineKeyboardMarkup([[_button("Cancel", "user:cancel"), _button("Main Dashboard", "user:main")]]),
+                parse_mode=None,
+            )
+
+
+async def _channel_membership(
+    context: ContextTypes.DEFAULT_TYPE,
+    user_id: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     channels = await _services(context)["channel_access"].required_channels()
     missing: list[dict[str, Any]] = []
     for channel in channels:
-        try:
-            member = await context.bot.get_chat_member(channel["telegram_chat_id"], user_id)
-            joined = member.status in {"creator", "administrator", "member"}
-            if member.status == "restricted":
-                joined = bool(getattr(member, "is_member", False))
-            if not joined:
-                missing.append(channel)
-        except TelegramError as exc:
-            logger.warning("Could not check required Telegram channel membership", extra={"error_type": type(exc).__name__})
-            return channels, True
-    return missing, False
+        for attempt in range(2):
+            try:
+                member = await context.bot.get_chat_member(channel["telegram_chat_id"], user_id)
+                joined = member.status in {"creator", "administrator", "member"}
+                if member.status == "restricted":
+                    joined = bool(getattr(member, "is_member", False))
+                if not joined:
+                    missing.append(channel)
+                break
+            except (BadRequest, Forbidden) as exc:
+                description = str(exc).casefold()
+                needs_admin = any(phrase in description for phrase in ("member list is inaccessible", "not enough rights", "bot is not a member"))
+                kind = "bot_admin_required" if needs_admin else "configuration_error"
+                logger.warning("Could not check required Telegram channel membership", extra={"error_type": type(exc).__name__, "kind": kind})
+                return missing, {"kind": kind, "channel": channel}
+            except TelegramError as exc:
+                if attempt == 0:
+                    await asyncio.sleep(1)
+                    continue
+                logger.warning("Telegram channel membership check failed after automatic retry", extra={"error_type": type(exc).__name__})
+                return missing, {"kind": "temporarily_unavailable", "channel": channel}
+    return missing, None
 
 
-async def _show_channel_join(update: Update, context: ContextTypes.DEFAULT_TYPE, channels: list[dict[str, Any]], *, unavailable: bool = False) -> None:
-    lines = ["📢 <b>Join our required channels</b>", "━━━━━━━━━━━━━━━━━━", "Join each channel below, then tap <b>I've Joined</b>."]
+def _start_membership_monitor(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user or context.user_data.get("membership_monitor_id"):
+        return
+    monitor_id = uuid4().hex
+    context.user_data["membership_monitor_id"] = monitor_id
+    context.application.create_task(
+        _monitor_channel_membership(update, context, user.id, monitor_id),
+        name=f"required-channel-monitor-{user.id}",
+    )
+
+
+async def _monitor_channel_membership(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    user_id: int,
+    monitor_id: str,
+) -> None:
+    try:
+        for _ in range(24):
+            await asyncio.sleep(15)
+            if context.user_data.get("membership_monitor_id") != monitor_id:
+                return
+            missing, verification_error = await _channel_membership(context, user_id)
+            if verification_error:
+                if verification_error.get("kind") == "temporarily_unavailable":
+                    continue
+                await _show_channel_join(
+                    update,
+                    context,
+                    await _services(context)["channel_access"].required_channels(),
+                    verification_error=verification_error,
+                )
+                return
+            if missing:
+                if not context.user_data.get("required_join_message"):
+                    await _show_channel_join(update, context, missing)
+                continue
+
+            context.user_data.pop("membership_monitor_id", None)
+            start_parameter = await _take_start_parameter(update, context)
+            await _complete_start(update, context, start_parameter)
+            return
+    except Exception as exc:
+        logger.warning("Automatic required-channel membership monitor stopped", extra={"error_type": type(exc).__name__})
+    finally:
+        if context.user_data.get("membership_monitor_id") == monitor_id:
+            context.user_data.pop("membership_monitor_id", None)
+
+
+async def _show_channel_join(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    channels: list[dict[str, Any]],
+    *,
+    verification_error: dict[str, Any] | None = None,
+) -> None:
+    lines = ["📢 <b>Required channel access</b>", "━━━━━━━━━━━━━━━━━━"]
+    if verification_error and verification_error.get("kind") == "bot_admin_required":
+        blocked_title = escape(str(verification_error["channel"].get("title") or "this channel"))
+        lines.append(f"⚠️ I can't verify membership in <b>{blocked_title}</b> because the bot needs administrator access there.")
+        lines.append("Ask a channel administrator to make this bot an administrator so membership can be checked automatically.")
+    elif verification_error and verification_error.get("kind") == "configuration_error":
+        blocked_title = escape(str(verification_error["channel"].get("title") or "this channel"))
+        lines.append(f"⚠️ Telegram rejected the membership check for <b>{blocked_title}</b>. Ask the bot administrator to review its channel settings.")
+    elif verification_error:
+        lines.append("I'm checking automatically. Your dashboard will open as soon as Telegram responds.")
+    else:
+        lines.append("Join the channel to continue. I'll check automatically and open your dashboard when Telegram confirms your membership.")
     rows = []
     for channel in channels:
         title = escape(str(channel.get("title") or channel.get("telegram_chat_id") or "Required channel"))
@@ -197,10 +439,6 @@ async def _show_channel_join(update: Update, context: ContextTypes.DEFAULT_TYPE,
             rows.append([InlineKeyboardButton(f"Join {title}"[:64], url=invite_url)])
         else:
             lines.append(f"• {title} — ask an administrator for an invite link.")
-    if unavailable:
-        lines.append("\nI couldn't verify membership. Please try again shortly.")
-    if channels:
-        rows.append([_button("✅ I've Joined", "channel:check")])
     keyboard = InlineKeyboardMarkup(rows) if rows else None
     text = "\n".join(lines)
     query = update.callback_query
@@ -242,22 +480,49 @@ async def required_channel_gate(update: Update, context: ContextTypes.DEFAULT_TY
 
     query = update.callback_query
     if query and query.data == "channel:check":
-        missing, unavailable = await _channel_membership(context, user.id)
-        if unavailable or missing:
-            await query.answer("Please join all required channels first.", show_alert=True)
-            await _show_channel_join(update, context, missing or channels, unavailable=unavailable)
+        await query.answer("Checking automatically…")
+        missing, verification_error = await _channel_membership(context, user.id)
+        if verification_error:
+            if verification_error["kind"] == "temporarily_unavailable":
+                _start_membership_monitor(update, context)
+                raise ApplicationHandlerStop
+            await _show_channel_join(update, context, channels, verification_error=verification_error)
             raise ApplicationHandlerStop
-        await query.answer("Membership verified.")
+        if missing:
+            await _show_channel_join(update, context, missing)
+            _start_membership_monitor(update, context)
+            raise ApplicationHandlerStop
+        context.user_data.pop("membership_monitor_id", None)
         context.user_data.pop("required_join_message", None)
         await _complete_start(update, context, await _take_start_parameter(update, context))
         raise ApplicationHandlerStop
 
-    missing, unavailable = await _channel_membership(context, user.id)
-    if unavailable or missing:
+    missing, verification_error = await _channel_membership(context, user.id)
+    if verification_error:
         if query:
-            await query.answer("Please join all required channels first.", show_alert=True)
-        await _show_channel_join(update, context, missing or channels, unavailable=unavailable)
+            if verification_error["kind"] == "temporarily_unavailable":
+                await query.answer("Checking automatically…")
+                _start_membership_monitor(update, context)
+                raise ApplicationHandlerStop
+            if verification_error["kind"] == "bot_admin_required":
+                alert = "The bot needs administrator access to verify this channel."
+            elif verification_error["kind"] == "configuration_error":
+                alert = "The channel settings need review by the bot administrator."
+            else:
+                alert = "Membership is being checked automatically."
+            await query.answer(alert, show_alert=True)
+        if verification_error["kind"] == "temporarily_unavailable":
+            _start_membership_monitor(update, context)
+        else:
+            await _show_channel_join(update, context, channels, verification_error=verification_error)
         raise ApplicationHandlerStop
+    if missing:
+        if query:
+            await query.answer("Join the required channel. I'll check automatically after you join.", show_alert=True)
+        await _show_channel_join(update, context, missing)
+        _start_membership_monitor(update, context)
+        raise ApplicationHandlerStop
+    context.user_data.pop("membership_monitor_id", None)
 
 
 def _channel_admin_keyboard(records: list[dict[str, Any]], manageable: bool) -> InlineKeyboardMarkup:
@@ -386,7 +651,7 @@ async def channel_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_message:
-        await update.effective_message.reply_text("Use /start to open the bot, /preferences to manage optional follow-up messages, or /referrals for the optional student referral program. Administrators can open content management with /admin, referral management with /referraladmin, and customer records with /crm.")
+        await update.effective_message.reply_text(translate("Use /start to open the bot, /projects to view your academic projects, /preferences to manage optional follow-up messages, or /referrals to view your automatic referral link and rewards. Assigned staff can use /staffprojects. Administrators can open content management with /admin, referral management with /referraladmin, and customer records with /crm.", update.effective_user.id if update.effective_user else None))
 
 
 async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -394,16 +659,10 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not await require_admin(update, config.admin_ids):
         return
     context.user_data.pop("pending_action", None)
-    keyboard = _main_keyboard()
-    message = "<b>AI Marketing Manager</b>\nChoose a section."
-    if update.effective_chat and update.effective_chat.type == "private" and config.telegram_webapp_url:
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("Open Admin Mini App", web_app=WebAppInfo(url=config.telegram_webapp_url))],
-            *keyboard.inline_keyboard,
-        ])
-    elif not config.telegram_webapp_url:
-        message += "\n\nThe Telegram Mini App needs a public HTTPS URL before its button can be shown."
-    await _present(update, message, keyboard)
+    message = "Admin Dashboard\nChoose a section below."
+    if not config.telegram_webapp_url:
+        message += "\n\nThe Admin Mini App button is unavailable until a public HTTPS URL is configured."
+    await _present(update, message, _admin_dashboard_keyboard(config), parse_mode=None)
 
 
 async def health_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -925,10 +1184,53 @@ async def _show_failed_posts(update: Update, context: ContextTypes.DEFAULT_TYPE,
     await _present(update, text, InlineKeyboardMarkup(rows))
 
 
+async def _handle_customer_dashboard_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    kind = context.user_data.get("customer_dashboard_pending")
+    message = update.effective_message
+    user = update.effective_user
+    chat = update.effective_chat
+    if kind not in {"writing_request", "support_request"} or not message or not user:
+        return False
+    if not chat or chat.type != "private":
+        return False
+    text = (message.text or "").strip()
+    if not 2 <= len(text) <= 1500:
+        await reply_localized(message, "Please send one message between 2 and 1,500 characters, or cancel from the menu.", user.id)
+        return True
+
+    config = _services(context)["config"]
+    display_name = " ".join((user.full_name or user.first_name or "Telegram user").split())[:100]
+    username = f"@{user.username}" if user.username else "not set"
+    request_label = "Writing request" if kind == "writing_request" else "Support request"
+    notification = f"{request_label}\nFrom: {display_name} ({username})\nTelegram user ID: {user.id}\n\n{text}"
+    sent = 0
+    for admin_id in config.admin_ids:
+        try:
+            await context.bot.send_message(chat_id=admin_id, text=notification, disable_web_page_preview=True)
+            sent += 1
+        except TelegramError as exc:
+            logger.info("Customer dashboard request could not be delivered to an administrator", extra={"error_type": type(exc).__name__})
+    context.user_data.pop("customer_dashboard_pending", None)
+    if sent:
+        confirmation = "Your writing request was sent to the team. They will follow up in this chat." if kind == "writing_request" else "Your support question was sent to the team. They will follow up in this chat."
+    else:
+        confirmation = "The team could not be reached right now. Please try again later from Help & Support."
+    await reply_localized(message, confirmation, user.id, reply_markup=_customer_dashboard_keyboard(), disable_web_page_preview=True)
+    return True
+
+
 async def _collect_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     from app.telegram.referral_handlers import handle_pending_referral_text
     from app.crm.telegram import crm_text_input
+    from app.wallet.telegram import wallet_text_input
+    from app.academic_projects.telegram import project_text_input
 
+    if await wallet_text_input(update, context):
+        return
+    if await project_text_input(update, context):
+        return
+    if await _handle_customer_dashboard_input(update, context):
+        return
     if await handle_pending_referral_text(update, context):
         return
     if await crm_text_input(update, context):
@@ -1090,7 +1392,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     try:
         if data == "mkt:main":
             context.user_data.pop("pending_action", None)
-            await _present(update, "<b>AI Marketing Manager</b>\nChoose a section.", _main_keyboard())
+            await _present(update, "Admin Dashboard\nChoose a section.", _main_keyboard(), parse_mode=None)
         elif data == "mkt:manager":
             strategy = await _services(context)["settings"].active_strategy()
             await _present(update, f"<b>AI Marketing Manager</b>\nStrategy: {escape((strategy or {}).get('name', 'not configured'))}\nThe bot generates structured drafts for administrator review. Publishing requires approval and a persistent schedule.", InlineKeyboardMarkup([[_button("Generate New Post", "mkt:generate")], _back()]))
@@ -1200,18 +1502,24 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 def register_handlers(application: Application) -> None:
+    application.add_handler(TypeHandler(Update, load_user_language), group=-2)
     application.add_handler(TypeHandler(Update, required_channel_gate), group=-1)
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("admin", admin_command))
     application.add_handler(CommandHandler("health", health_command))
     application.add_handler(CallbackQueryHandler(channel_admin_callback, pattern=r"^channel:"))
+    application.add_handler(CallbackQueryHandler(user_dashboard_callback, pattern=r"^user:"))
     application.add_handler(CallbackQueryHandler(callback_handler, pattern=r"^mkt:"))
     from app.telegram.referral_handlers import register_referral_handlers
     from app.crm.telegram import register_crm_handlers
+    from app.wallet.telegram import register_wallet_handlers
+    from app.academic_projects.telegram import register_academic_project_handlers
 
     register_referral_handlers(application)
     register_crm_handlers(application)
+    register_wallet_handlers(application)
+    register_academic_project_handlers(application)
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, _collect_input))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, channel_admin_text), group=1)
 

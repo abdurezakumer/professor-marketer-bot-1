@@ -18,6 +18,19 @@ class CRMRepository:
             "p_start_parameter": start_parameter[:128],
         }))
 
+    async def language(self, user_id: int) -> str:
+        result = await self.db.rpc("crm_get_language", {"p_telegram_user_id": user_id})
+        value = getattr(result, "data", None)
+        return "am" if value == "am" else "en"
+
+    async def set_language(self, user_id: int, language_code: str) -> bool:
+        if language_code not in {"en", "am"}:
+            raise ValueError("Unsupported language.")
+        result = await self.db.rpc("crm_set_language", {
+            "p_telegram_user_id": user_id, "p_language_code": language_code,
+        })
+        return bool(getattr(result, "data", False))
+
     async def preferences(self, user_id: int) -> dict[str, Any]:
         result = await self.db.rpc("crm_get_preferences", {"p_telegram_user_id": user_id})
         value = getattr(result, "data", None)
@@ -99,6 +112,21 @@ class CRMRepository:
     async def get_order(self, order_id: str) -> dict[str, Any] | None:
         return result_one(await self.db.execute(
             self.db.client.table("crm_orders").select("*").eq("id", order_id).limit(1)
+        ))
+
+    async def orders_for_telegram_user(self, telegram_user_id: int, *, limit: int = 10) -> list[dict[str, Any]]:
+        customer = result_one(await self.db.execute(
+            self.db.client.table("crm_customers").select("id")
+            .eq("telegram_user_id", telegram_user_id).limit(1)
+        ))
+        if not customer:
+            return []
+        return result_rows(await self.db.execute(
+            self.db.client.table("crm_orders")
+            .select("id,service_category,status,submitted_at,delivered_at")
+            .eq("customer_id", customer["id"])
+            .order("submitted_at", desc=True)
+            .limit(max(1, min(limit, 50)))
         ))
 
     async def orders(self, *, status: str | None = None, page: int = 0, page_size: int = 8) -> list[dict[str, Any]]:

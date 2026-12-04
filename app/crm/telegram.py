@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
+from app.i18n import reply_localized, set_cached_language, translate, translate_markup
 from app.crm.repository import CRMRepository
 from app.crm.recommendations import generate_crm_recommendations
 from app.security import require_admin
@@ -47,6 +48,9 @@ async def _business_timezone(context: ContextTypes.DEFAULT_TYPE) -> str:
 
 
 async def _show(update: Update, text: str, keyboard: InlineKeyboardMarkup | None = None) -> None:
+    user_id = update.effective_user.id if update.effective_user else None
+    text = translate(text, user_id)
+    keyboard = translate_markup(keyboard, user_id)
     query = update.callback_query
     if query:
         await query.edit_message_text(text, reply_markup=keyboard, parse_mode="HTML", disable_web_page_preview=True)
@@ -54,12 +58,14 @@ async def _show(update: Update, text: str, keyboard: InlineKeyboardMarkup | None
         await update.effective_message.reply_text(text, reply_markup=keyboard, parse_mode="HTML", disable_web_page_preview=True)
 
 
-def _prefs_keyboard(preferences: dict[str, Any]) -> InlineKeyboardMarkup:
+def _prefs_keyboard(preferences: dict[str, Any], language_code: str = "en") -> InlineKeyboardMarkup:
     marketing = bool(preferences.get("marketing_messages_enabled", False))
     feedback = bool(preferences.get("feedback_requests_enabled", True))
     return InlineKeyboardMarkup([
         [_button(f"Promotional messages: {'On' if marketing else 'Off'}", f"crm:setpref:MARKETING:{int(not marketing)}")],
         [_button(f"Feedback requests: {'On' if feedback else 'Off'}", f"crm:setpref:FEEDBACK:{int(not feedback)}")],
+        [_button(f"Language: {'Amharic' if language_code == 'am' else 'English'}", "crm:language")],
+        [_button("Main Dashboard", "user:main")],
     ])
 
 
@@ -68,12 +74,14 @@ async def customer_preferences_command(update: Update, context: ContextTypes.DEF
     if not user or not update.effective_message:
         return
     if not update.effective_chat or update.effective_chat.type != "private":
-        await update.effective_message.reply_text("For privacy, manage message preferences in a private chat with this bot.")
+        await reply_localized(update.effective_message, "For privacy, manage message preferences in a private chat with this bot.", user.id)
         return
     prefs = await _crm(context).preferences(user.id)
+    language_code = await _crm(context).language(user.id)
+    message = "<b>Message preferences</b>\nOrder and delivery updates are transactional. Promotional messages are optional and off by default. You can also stop feedback requests."
     await update.effective_message.reply_text(
-        "<b>Message preferences</b>\nOrder and delivery updates are transactional. Promotional messages are optional and off by default. You can also stop feedback requests.",
-        reply_markup=_prefs_keyboard(prefs), parse_mode="HTML",
+        translate(message, user.id),
+        reply_markup=translate_markup(_prefs_keyboard(prefs, language_code), user.id), parse_mode="HTML",
     )
 
 
@@ -406,13 +414,33 @@ async def customer_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await query.answer("For privacy, open the bot in a private chat.", show_alert=True)
         return
     await query.answer()
+    context.user_data.pop("customer_dashboard_pending", None)
+    context.user_data.pop("wallet_pending", None)
     context.user_data.pop("crm_pending", None)
     data = query.data or ""
     crm = _crm(context)
     try:
         if data == "crm:prefs":
             prefs = await crm.preferences(user.id)
-            await _show(update, "<b>Message preferences</b>\nTransactional order updates remain available. Promotional messages are optional and off by default.", _prefs_keyboard(prefs))
+            language_code = await crm.language(user.id)
+            await _show(update, "<b>Message preferences</b>\nTransactional order updates remain available. Promotional messages are optional and off by default.", _prefs_keyboard(prefs, language_code))
+        elif data == "crm:language":
+            language_code = await crm.language(user.id)
+            text = "<b>Choose your language</b>\nThe selected language applies across user menus and messages."
+            buttons = InlineKeyboardMarkup([
+                [_button(("✓ " if language_code == "en" else "") + "English", "crm:language:set:en")],
+                [_button(("✓ " if language_code == "am" else "") + "Amharic", "crm:language:set:am")],
+                [_button("Back to Settings", "crm:prefs")],
+            ])
+            await _show(update, text, buttons)
+        elif data.startswith("crm:language:set:"):
+            language_code = data.rsplit(":", 1)[1]
+            if language_code not in {"en", "am"} or not await crm.set_language(user.id, language_code):
+                raise ValueError("language could not be saved")
+            set_cached_language(user.id, language_code)
+            prefs = await crm.preferences(user.id)
+            message = "Language updated to Amharic." if language_code == "am" else "Language updated to English."
+            await _show(update, message, _prefs_keyboard(prefs, language_code))
         elif data.startswith("crm:setpref:"):
             _, _, pref, value = data.split(":", 3)
             if pref not in {"MARKETING", "FEEDBACK"}:
@@ -420,7 +448,7 @@ async def customer_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             if not await crm.set_preference(user.id, pref, value == "1"):
                 raise ValueError("customer profile not found")
             prefs = await crm.preferences(user.id)
-            await _show(update, "Preference saved.", _prefs_keyboard(prefs))
+            await _show(update, "Preference saved.", _prefs_keyboard(prefs, await crm.language(user.id)))
         elif data.startswith("crm:act:"):
             _, _, job_id, action = data.split(":", 3)
             if action.startswith("rate") or action in {"share", "skip"}:
@@ -501,14 +529,14 @@ async def crm_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     text = (message.text or "").strip()
     if text.casefold() == "/cancel":
         context.user_data.pop("crm_pending", None)
-        await message.reply_text("Cancelled.")
+        await reply_localized(message, "Cancelled.", update.effective_user.id if update.effective_user else None)
         return True
     kind = pending.get("kind")
     try:
         if kind == "customer_complaint":
             user = update.effective_user
             if len(text) < 2 or len(text) > 2000:
-                await message.reply_text("Please keep the description between 2 and 2,000 characters.")
+                await reply_localized(message, "Please keep the description between 2 and 2,000 characters.", user.id)
                 return True
             result = await _crm(context).feedback_action(user.id, pending["job_id"], "REPORT_PROBLEM", text=text)
             context.user_data.pop("crm_pending", None)
@@ -518,29 +546,29 @@ async def crm_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                         await context.bot.send_message(admin_id, f"New customer complaint\nCustomer Telegram ID: {user.id}\nDetails: {escape(text)}", parse_mode="HTML")
                     except Exception:
                         logger.info("Unable to deliver private CRM complaint notification", extra={"error_type": "send_failed"})
-                await message.reply_text("Thanks for letting us know. An administrator will review the issue.")
+                await reply_localized(message, "Thanks for letting us know. An administrator will review the issue.", user.id)
         elif kind == "customer_grade":
             if len(text) > 100:
-                await message.reply_text("Please keep the result under 100 characters, or send /cancel.")
+                await reply_localized(message, "Please keep the result under 100 characters, or send /cancel.", update.effective_user.id)
                 return True
             result = await _crm(context).feedback_action(update.effective_user.id, pending["job_id"], "SAVE_" + pending["format"], text=text)
             context.user_data.pop("crm_pending", None)
             keyboard = InlineKeyboardMarkup([[_button("Share optional instructor feedback", f"crm:instructor:{pending['job_id']}")]])
-            await message.reply_text("Your voluntary result was saved with its grade format. Sharing instructor comments is optional." if result else "This request is no longer available.", reply_markup=keyboard if result else None)
+            await reply_localized(message, "Your voluntary result was saved with its grade format. Sharing instructor comments is optional." if result else "This request is no longer available.", update.effective_user.id, reply_markup=keyboard if result else None)
         elif kind == "customer_instructor_feedback":
             if len(text) > 2000:
-                await message.reply_text("Please keep the comment under 2,000 characters, or send /cancel.")
+                await reply_localized(message, "Please keep the comment under 2,000 characters, or send /cancel.", update.effective_user.id)
                 return True
             result = await _crm(context).set_academic_feedback(update.effective_user.id, pending["job_id"], text)
             context.user_data.pop("crm_pending", None)
-            await message.reply_text("Your optional instructor comment was saved." if result else "This request is no longer available.")
+            await reply_localized(message, "Your optional instructor comment was saved." if result else "This request is no longer available.", update.effective_user.id)
         elif kind == "customer_feedback_text":
             if len(text) < 2 or len(text) > 2000:
-                await message.reply_text("Please keep feedback between 2 and 2,000 characters, or send /cancel.")
+                await reply_localized(message, "Please keep feedback between 2 and 2,000 characters, or send /cancel.", update.effective_user.id)
                 return True
             result = await _crm(context).feedback_action(update.effective_user.id, pending["job_id"], "SAVE_FEEDBACK_TEXT", text=text)
             context.user_data.pop("crm_pending", None)
-            await message.reply_text("Thank you. Your optional feedback was saved." if result else "This request is no longer available.")
+            await reply_localized(message, "Thank you. Your optional feedback was saved." if result else "This request is no longer available.", update.effective_user.id)
         elif kind == "admin_search":
             if not await require_admin(update, _services(context)["config"].admin_ids):
                 context.user_data.pop("crm_pending", None)

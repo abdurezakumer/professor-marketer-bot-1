@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from decimal import Decimal, InvalidOperation
 from typing import Literal
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -22,6 +23,7 @@ class Settings(BaseSettings):
     telegram_channel_id: str = ""
     telegram_discussion_group: str = ""
     telegram_required_channels: str = ""
+    telegram_project_storage_channel_id: str = ""
 
     supabase_url: str = ""
     supabase_service_role_key: SecretStr = SecretStr("")
@@ -30,6 +32,11 @@ class Settings(BaseSettings):
     openai_api_key: SecretStr = SecretStr("")
     deepseek_api_key: SecretStr = SecretStr("")
     referral_payout_encryption_key: SecretStr = SecretStr("")
+    system_coin_topup_etb_per_coin: str = ""
+    system_coin_topup_receiver_account: str = ""
+    system_coin_topup_receiver_name: str = ""
+    system_coin_topup_payment_instructions: str = ""
+    system_coin_topup_max_receipt_age_hours: int = Field(default=72, ge=1, le=720)
 
     telegram_webapp_url: str = ""
     web_host: str = "127.0.0.1"
@@ -51,6 +58,8 @@ class Settings(BaseSettings):
     referral_reward_review_required: bool = True
     referral_risk_review_enabled: bool = True
     max_referral_reward_percentage: float = Field(default=50, gt=0, le=100)
+    referral_service_commission_percentage: Decimal = Field(default=Decimal("10"), gt=0, le=100)
+    referral_service_commission_minimum_withdrawal: Decimal = Field(default=Decimal("100"), gt=0)
 
     @field_validator("default_timezone")
     @classmethod
@@ -75,6 +84,20 @@ class Settings(BaseSettings):
         value = value.upper()
         if not value.isalpha():
             raise ValueError("DEFAULT_REFERRAL_CURRENCY must be a three-letter currency code.")
+        return value
+
+    @field_validator("system_coin_topup_etb_per_coin")
+    @classmethod
+    def validate_coin_topup_rate(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            return ""
+        try:
+            rate = Decimal(value)
+        except InvalidOperation as exc:
+            raise ValueError("SYSTEM_COIN_TOPUP_ETB_PER_COIN must be a positive decimal.") from exc
+        if not rate.is_finite() or rate <= 0 or rate.as_tuple().exponent < -4:
+            raise ValueError("SYSTEM_COIN_TOPUP_ETB_PER_COIN must be positive with no more than four decimal places.")
         return value
 
     @field_validator("telegram_webapp_url")
@@ -123,6 +146,10 @@ class Settings(BaseSettings):
             channels.append({"telegram_chat_id": chat_id, "invite_url": invite_url, "title": title})
         return channels
 
+    @property
+    def project_storage_channel_id(self) -> str:
+        return self.telegram_project_storage_channel_id.strip()
+
     def provider_key(self, provider: str) -> str | None:
         values = {
             "gemini": self.gemini_api_key,
@@ -134,6 +161,19 @@ class Settings(BaseSettings):
 
     def provider_configured(self, provider: str) -> bool:
         return self.provider_key(provider) is not None
+
+    @property
+    def system_coin_topup_rate(self) -> Decimal | None:
+        raw = self.system_coin_topup_etb_per_coin.strip()
+        if not raw:
+            return None
+        try:
+            rate = Decimal(raw)
+        except InvalidOperation as exc:
+            raise ValueError("SYSTEM_COIN_TOPUP_ETB_PER_COIN must be a positive decimal.") from exc
+        if not rate.is_finite() or rate <= 0 or rate.as_tuple().exponent < -4:
+            raise ValueError("SYSTEM_COIN_TOPUP_ETB_PER_COIN must be positive with no more than four decimal places.")
+        return rate
 
     def validate_startup(self) -> None:
         missing = []

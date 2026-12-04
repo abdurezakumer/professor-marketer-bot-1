@@ -12,6 +12,7 @@ from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, Tele
 
 from app.config import Settings
 from app.crm.repository import CRMRepository
+from app.i18n import set_cached_language, translate, translate_markup
 
 logger = logging.getLogger(__name__)
 
@@ -81,9 +82,14 @@ class CRMFollowupWorker:
         user_id = int(job["telegram_user_id"])
         job_id = str(job["id"])
         try:
+            try:
+                language_code = await self.crm.language(user_id)
+                set_cached_language(user_id, language_code)
+            except Exception:
+                language_code = "en"
             message = await self.bot.send_message(
-                chat_id=user_id, text=str(job["message_text"]),
-                reply_markup=followup_keyboard(job),
+                chat_id=user_id, text=translate(str(job["message_text"]), user_id),
+                reply_markup=translate_markup(followup_keyboard(job), user_id),
                 read_timeout=20, write_timeout=20, connect_timeout=10,
             )
         except RetryAfter as exc:
