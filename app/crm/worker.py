@@ -68,9 +68,9 @@ class CRMFollowupWorker:
             except TimeoutError:
                 pass
 
-    async def run_once(self) -> int:
+    async def run_once(self, *, refresh_lifecycle: bool = True) -> int:
         now = datetime.now(timezone.utc)
-        if self._last_lifecycle_refresh is None or now - self._last_lifecycle_refresh >= timedelta(hours=1):
+        if refresh_lifecycle and (self._last_lifecycle_refresh is None or now - self._last_lifecycle_refresh >= timedelta(hours=1)):
             await self.crm.refresh_inactive_customers()
             self._last_lifecycle_refresh = now
         jobs = await self.crm.claim_due(self.worker_id, self.config.scheduler_batch_size)

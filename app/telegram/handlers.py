@@ -8,7 +8,7 @@ from decimal import Decimal, InvalidOperation
 from html import escape
 from typing import Any
 from urllib.parse import urlsplit
-from uuid import UUID, uuid4
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
@@ -336,11 +336,19 @@ async def _channel_membership(
     user_id: int,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     channels = await _services(context)["channel_access"].required_channels()
+    return await _channel_membership_for_user(context.bot, channels, user_id)
+
+
+async def _channel_membership_for_user(
+    bot: Any,
+    channels: list[dict[str, Any]],
+    user_id: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     missing: list[dict[str, Any]] = []
     for channel in channels:
         for attempt in range(2):
             try:
-                member = await context.bot.get_chat_member(channel["telegram_chat_id"], user_id)
+                member = await bot.get_chat_member(channel["telegram_chat_id"], user_id)
                 joined = member.status in {"creator", "administrator", "member"}
                 if member.status == "restricted":
                     joined = bool(getattr(member, "is_member", False))
@@ -364,52 +372,11 @@ async def _channel_membership(
 
 def _start_membership_monitor(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
-    if not user or context.user_data.get("membership_monitor_id"):
+    if not user:
         return
-    monitor_id = uuid4().hex
-    context.user_data["membership_monitor_id"] = monitor_id
-    context.application.create_task(
-        _monitor_channel_membership(update, context, user.id, monitor_id),
-        name=f"required-channel-monitor-{user.id}",
-    )
-
-
-async def _monitor_channel_membership(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    user_id: int,
-    monitor_id: str,
-) -> None:
-    try:
-        for _ in range(24):
-            await asyncio.sleep(15)
-            if context.user_data.get("membership_monitor_id") != monitor_id:
-                return
-            missing, verification_error = await _channel_membership(context, user_id)
-            if verification_error:
-                if verification_error.get("kind") == "temporarily_unavailable":
-                    continue
-                await _show_channel_join(
-                    update,
-                    context,
-                    await _services(context)["channel_access"].required_channels(),
-                    verification_error=verification_error,
-                )
-                return
-            if missing:
-                if not context.user_data.get("required_join_message"):
-                    await _show_channel_join(update, context, missing)
-                continue
-
-            context.user_data.pop("membership_monitor_id", None)
-            start_parameter = await _take_start_parameter(update, context)
-            await _complete_start(update, context, start_parameter)
-            return
-    except Exception as exc:
-        logger.warning("Automatic required-channel membership monitor stopped", extra={"error_type": type(exc).__name__})
-    finally:
-        if context.user_data.get("membership_monitor_id") == monitor_id:
-            context.user_data.pop("membership_monitor_id", None)
+    # Vercel Functions are request-scoped. The scheduled runtime checks this durable marker
+    # and opens the dashboard after membership is confirmed.
+    context.user_data["membership_check_pending"] = True
 
 
 async def _show_channel_join(
@@ -493,6 +460,7 @@ async def required_channel_gate(update: Update, context: ContextTypes.DEFAULT_TY
             _start_membership_monitor(update, context)
             raise ApplicationHandlerStop
         context.user_data.pop("membership_monitor_id", None)
+        context.user_data.pop("membership_check_pending", None)
         context.user_data.pop("required_join_message", None)
         await _complete_start(update, context, await _take_start_parameter(update, context))
         raise ApplicationHandlerStop
@@ -523,6 +491,7 @@ async def required_channel_gate(update: Update, context: ContextTypes.DEFAULT_TY
         _start_membership_monitor(update, context)
         raise ApplicationHandlerStop
     context.user_data.pop("membership_monitor_id", None)
+    context.user_data.pop("membership_check_pending", None)
 
 
 def _channel_admin_keyboard(records: list[dict[str, Any]], manageable: bool) -> InlineKeyboardMarkup:

@@ -39,6 +39,9 @@ class Settings(BaseSettings):
     system_coin_topup_max_receipt_age_hours: int = Field(default=72, ge=1, le=720)
 
     telegram_webapp_url: str = ""
+    telegram_webhook_url: str = ""
+    telegram_webhook_secret: SecretStr = SecretStr("")
+    cron_secret: SecretStr = SecretStr("")
     web_host: str = "127.0.0.1"
     web_port: int = Field(default=8765, ge=1024, le=65535)
     enable_local_admin_server: bool = True
@@ -109,6 +112,24 @@ class Settings(BaseSettings):
             parsed = urlsplit(value)
             if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
                 raise ValueError("TELEGRAM_WEBAPP_URL must be an HTTPS URL without embedded credentials.")
+        return value
+
+    @field_validator("telegram_webhook_url")
+    @classmethod
+    def validate_telegram_webhook_url(cls, value: str) -> str:
+        value = value.strip()
+        if value:
+            parsed = urlsplit(value)
+            if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+                raise ValueError("TELEGRAM_WEBHOOK_URL must be an HTTPS URL without embedded credentials.")
+        return value
+
+    @field_validator("telegram_webhook_secret")
+    @classmethod
+    def validate_telegram_webhook_secret(cls, value: SecretStr) -> SecretStr:
+        raw = value.get_secret_value()
+        if raw and (len(raw) > 256 or any(char not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-" for char in raw)):
+            raise ValueError("TELEGRAM_WEBHOOK_SECRET must use 1-256 letters, numbers, underscores, or hyphens.")
         return value
 
     @property

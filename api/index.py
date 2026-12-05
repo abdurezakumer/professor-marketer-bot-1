@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import secrets
@@ -17,6 +18,11 @@ from app.webadmin import (
     _HTML,
     _dispatch_action,
     validate_init_data,
+)
+from app.telegram.webhook_runtime import (
+    configure_runtime_notifications,
+    process_webhook_update,
+    run_scheduled_tasks,
 )
 
 logger = logging.getLogger("vercel_admin_miniapp")
@@ -73,6 +79,9 @@ class handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         path = self._route_path()
+        if path == "/api/cron/run":
+            self._handle_scheduled_runtime()
+            return
         if path in {"/", "/admin", "/admin/"}:
             nonce = secrets.token_urlsafe(18)
             document = _ADMIN_HTML if path.startswith("/admin") else _HTML
@@ -95,6 +104,9 @@ class handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = self._route_path()
+        if path == "/api/telegram/webhook":
+            self._handle_telegram_webhook()
+            return
         if path not in {"/api/admin/dashboard", "/api/admin/action"}:
             self._respond(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not_found"}')
             return
@@ -137,7 +149,7 @@ class handler(BaseHTTPRequestHandler):
                         "scheduler_running": None,
                         "referral_worker_running": None,
                         "crm_worker_running": None,
-                        "worker_status_note": "Background workers run on the persistent Telegram bot host, not in Vercel Functions.",
+                        "worker_status_note": "Scheduled publishing, referrals, CRM follow-ups, and membership checks run through the authenticated Vercel Cron endpoint.",
                     })
             body = json.dumps(data, ensure_ascii=False, default=str, separators=(",", ":")).encode("utf-8")
             self._respond(HTTPStatus.OK, "application/json; charset=utf-8", body)
@@ -147,6 +159,86 @@ class handler(BaseHTTPRequestHandler):
         except Exception as exc:
             logger.error("Vercel Mini App action failed (%s)", type(exc).__name__)
             self._respond(HTTPStatus.SERVICE_UNAVAILABLE, "application/json", b'{"error":"admin_action_unavailable"}')
+
+    def _read_json_body(self) -> dict[str, object] | None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return None
+        if length < 1 or length > MAX_BODY_BYTES:
+            return None
+        try:
+            payload = json.loads(self.rfile.read(length))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def _handle_telegram_webhook(self) -> None:
+        settings = get_settings()
+        expected_secret = settings.telegram_webhook_secret.get_secret_value()
+        supplied_secret = self.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if not expected_secret:
+            self._respond(HTTPStatus.SERVICE_UNAVAILABLE, "application/json", b'{"error":"webhook_not_configured"}')
+            return
+        if not hmac.compare_digest(expected_secret.encode("utf-8"), supplied_secret.encode("utf-8")):
+            self._respond(HTTPStatus.FORBIDDEN, "application/json", b'{"error":"unauthorized"}')
+            return
+
+        payload = self._read_json_body()
+        if payload is None or type(payload.get("update_id")) is not int or payload["update_id"] < 0:
+            self._respond(HTTPStatus.BAD_REQUEST, "application/json", b'{"error":"invalid_update"}')
+            return
+        try:
+            asyncio.run(self._process_telegram_webhook(payload))
+            self._respond(HTTPStatus.OK, "application/json", b'{"ok":true}')
+        except Exception as exc:
+            logger.error("Telegram webhook invocation failed (%s)", type(exc).__name__)
+            self._respond(HTTPStatus.SERVICE_UNAVAILABLE, "application/json", b'{"error":"webhook_processing_failed"}')
+
+    async def _process_telegram_webhook(self, payload: dict[str, object]) -> None:
+        application = build_application(webhook_mode=True)
+        initialized = False
+        try:
+            await application.initialize()
+            initialized = True
+            await configure_runtime_notifications(application)
+            await process_webhook_update(application, payload)
+        finally:
+            if initialized:
+                await application.shutdown()
+
+    def _handle_scheduled_runtime(self) -> None:
+        settings = get_settings()
+        expected_secret = settings.cron_secret.get_secret_value()
+        supplied = self.headers.get("Authorization", "")
+        prefix = "Bearer "
+        token = supplied[len(prefix):] if supplied.startswith(prefix) else ""
+        if not expected_secret:
+            self._respond(HTTPStatus.SERVICE_UNAVAILABLE, "application/json", b'{"error":"cron_not_configured"}')
+            return
+        if not hmac.compare_digest(expected_secret.encode("utf-8"), token.encode("utf-8")):
+            self._respond(HTTPStatus.FORBIDDEN, "application/json", b'{"error":"unauthorized"}')
+            return
+
+        try:
+            result = asyncio.run(self._run_scheduled_runtime())
+            body = json.dumps({"ok": True, "processed": result}, separators=(",", ":")).encode("utf-8")
+            self._respond(HTTPStatus.OK, "application/json; charset=utf-8", body)
+        except Exception as exc:
+            logger.error("Scheduled runtime invocation failed (%s)", type(exc).__name__)
+            self._respond(HTTPStatus.SERVICE_UNAVAILABLE, "application/json", b'{"error":"scheduled_runtime_failed"}')
+
+    async def _run_scheduled_runtime(self) -> dict[str, int]:
+        application = build_application(webhook_mode=True)
+        initialized = False
+        try:
+            await application.initialize()
+            initialized = True
+            await configure_runtime_notifications(application)
+            return await run_scheduled_tasks(application)
+        finally:
+            if initialized:
+                await application.shutdown()
 
     def log_message(self, format: str, *args: object) -> None:
         logger.info("Vercel Mini App request from %s", self.client_address[0])

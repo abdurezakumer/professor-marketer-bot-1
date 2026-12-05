@@ -133,7 +133,7 @@ async def post_shutdown(application: Application) -> None:
         services["web_thread"] = None
 
 
-def build_application() -> Application:
+def build_application(*, webhook_mode: bool = False) -> Application:
     config = get_settings()
     config.validate_startup()
     configure_logging(config)
@@ -157,14 +157,18 @@ def build_application() -> Application:
         "wallet": SystemCoinWalletService(db, config),
         "channel_access": TelegramAccess(config, db),
     }
-    application = (
+    builder = (
         Application.builder()
         .token(config.telegram_bot_token.get_secret_value())
         .rate_limiter(AIORateLimiter())
         .post_init(post_init)
         .post_shutdown(post_shutdown)
-        .build()
     )
+    if webhook_mode:
+        from app.telegram.webhook_runtime import SupabaseTelegramPersistence
+
+        builder = builder.updater(None).persistence(SupabaseTelegramPersistence(db))
+    application = builder.build()
     application.bot_data["services"] = services
     register_handlers(application)
     return application

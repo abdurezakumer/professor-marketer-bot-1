@@ -2,20 +2,16 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
     "api/index.py": {
-      "maxDuration": 60,
+      "maxDuration": 300,
       "regions": ["lhr1"]
     }
   },
-  "daemons": {
-    "telegram-bot": {
-      "root": ".",
-      "entrypoint": "Dockerfile.vercel",
-      "command": ["python", "-m", "app.main"],
-      "instances": {
-        "lhr1": 1
-      }
+  "crons": [
+    {
+      "path": "/api/cron/run",
+      "schedule": "* * * * *"
     }
-  },
+  ],
   "rewrites": [
     {
       "source": "/(.*)",
