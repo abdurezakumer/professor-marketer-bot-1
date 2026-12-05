@@ -92,7 +92,9 @@ class GeminiProvider(AIProvider):
             except (TypeError, ValueError):
                 status_code = None
             code_text = str(code).upper()
-            transient = status in {408, 429, 500, 502, 503, 504} or any(x in code_text for x in ("TIMEOUT", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "INTERNAL"))
+            transient = status_code in {408, 429, 500, 502, 503, 504} or any(
+                x in code_text for x in ("TIMEOUT", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "INTERNAL")
+            )
             permanent = (status_code is not None and 400 <= status_code < 500) or any(
                 x in code_text for x in ("INVALID_ARGUMENT", "UNAUTHENTICATED", "PERMISSION_DENIED", "NOT_FOUND")
             )
