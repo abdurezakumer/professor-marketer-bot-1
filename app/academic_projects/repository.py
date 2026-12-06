@@ -28,7 +28,8 @@ class AcademicProjectRepository:
     async def get_for_user(self, project_id: str, telegram_user_id: int) -> dict[str, Any] | None:
         return result_one(await self.db.execute(
             self.db.client.table("academic_projects").select("*")
-            .eq("id", project_id).eq("telegram_user_id", telegram_user_id).limit(1)
+            .eq("id", project_id).eq("telegram_user_id", telegram_user_id)
+            .neq("status", "CANCELLED").limit(1)
         ))
 
     async def get_for_staff(self, project_id: str, telegram_user_id: int) -> dict[str, Any] | None:
@@ -48,7 +49,8 @@ class AcademicProjectRepository:
         result = await self.db.execute(
             self.db.client.table("academic_projects")
             .select("id,project_code,service_type,project_title,status,progress_percent,deadline,created_at", count="exact")
-            .eq("telegram_user_id", telegram_user_id).order("created_at", desc=True)
+            .eq("telegram_user_id", telegram_user_id).neq("status", "CANCELLED")
+            .order("created_at", desc=True)
             .range(max(0, page) * page_size, max(0, page) * page_size + page_size - 1)
         )
         return result_rows(result), int(getattr(result, "count", 0) or 0)

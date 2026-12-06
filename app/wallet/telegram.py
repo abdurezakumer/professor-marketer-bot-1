@@ -55,6 +55,19 @@ def _provider_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
+def _topup_package_keyboard() -> InlineKeyboardMarkup:
+    packages = (50, 100, 200, 500, 1000, 3000)
+    rows = [
+        [_button(f"{amount:,} coins", f"wallet:package:{amount}") for amount in packages[index:index + 2]]
+        for index in range(0, len(packages), 2)
+    ]
+    rows.extend([
+        [_button("Other amount", "wallet:other")],
+        [_button("Cancel", "wallet:cancel")],
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
 def _receipt_input_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[_button("Cancel", "wallet:cancel")]])
 
@@ -161,7 +174,13 @@ async def wallet_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     context.user_data.pop("customer_dashboard_pending", None)
     data = query.data or ""
-    if data == "wallet:topup" and _services(context)["config"].demo_mode:
+    is_topup_action = (
+        data in {"wallet:topup", "wallet:other"}
+        or data.startswith("wallet:package:")
+        or data.startswith("wallet:provider:")
+    )
+    if is_topup_action and _services(context)["config"].demo_mode:
+        context.user_data.pop("wallet_pending", None)
         await query.answer("Coin top-ups are disabled in this free demo.", show_alert=True)
         await show_user_wallet(update, context)
         return
@@ -170,12 +189,37 @@ async def wallet_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         context.user_data.pop("wallet_pending", None)
         await show_user_wallet(update, context)
     elif data == "wallet:topup":
+        context.user_data["wallet_pending"] = {"kind": "topup_package"}
+        await _show(
+            update,
+            "<b>Top up your system coins</b>\nChoose a package. After payment, send the SMS text, transaction ID, or receipt screenshot. The bot checks the provider's receipt page directly. If the site cannot be reached or the receipt cannot be matched, it goes to admin review.",
+            _topup_package_keyboard(),
+        )
+    elif data == "wallet:other":
+        action = context.user_data.get("wallet_pending")
+        if not isinstance(action, dict) or action.get("kind") != "topup_package":
+            await show_user_wallet(update, context)
+            return
         context.user_data["wallet_pending"] = {"kind": "topup_amount"}
         await _show(
             update,
-            "<b>Top up your system coins</b>\nSend the number of coins you want. After payment, send the SMS text, transaction ID, or receipt screenshot. The bot checks the provider's receipt page directly. If the site cannot be reached or the receipt cannot be matched, it goes to admin review.",
-            InlineKeyboardMarkup([[_button("Cancel", "wallet:cancel")]]),
+            "Send the number of coins you want to purchase. You can use up to two decimal places.",
+            _receipt_input_keyboard(),
         )
+    elif data.startswith("wallet:package:"):
+        action = context.user_data.get("wallet_pending")
+        try:
+            amount = int(data.rsplit(":", 1)[1])
+        except (ValueError, IndexError):
+            amount = 0
+        if not isinstance(action, dict) or action.get("kind") != "topup_package" or amount not in {50, 100, 200, 500, 1000, 3000}:
+            context.user_data.pop("wallet_pending", None)
+            await _show(update, "That coin package expired. Open Wallet and choose a package again.", _wallet_keyboard())
+            return
+        context.user_data["wallet_pending"] = {
+            "kind": "topup_provider", "amount": str(amount), "idempotency_key": str(uuid4()),
+        }
+        await _show(update, f"You selected <b>{amount:,} system coins</b>. Choose your payment provider:", _provider_keyboard())
     elif data.startswith("wallet:provider:"):
         provider = data.rsplit(":", 1)[1]
         if provider not in {"cbe", "telebirr"}:

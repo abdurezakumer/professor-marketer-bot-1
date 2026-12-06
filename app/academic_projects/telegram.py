@@ -551,7 +551,12 @@ async def _show_project_dashboard(
     ))
 
 
-async def show_user_projects(update: Update, context: ContextTypes.DEFAULT_TYPE, page: int = 0) -> None:
+async def show_user_projects(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    page: int = 0,
+    notice: str | None = None,
+) -> None:
     user = update.effective_user
     if not user:
         return
@@ -570,10 +575,10 @@ async def show_user_projects(update: Update, context: ContextTypes.DEFAULT_TYPE,
     if clamped_page != page:
         page = clamped_page
         projects, _ = await _repo(context).list_for_user(user.id, page=page, page_size=8)
-    lines = [
-        f"<b>📁 My Academic Projects · {page + 1}/{page_count}</b>",
-        "Drafts are automatically removed after 7 days without activity.",
-    ]
+    lines = [f"<b>📁 My Academic Projects · {page + 1}/{page_count}</b>"]
+    if notice:
+        lines.append(f"✅ {escape(notice)}")
+    lines.append("Drafts are automatically removed after 7 days without activity.")
     rows: list[list[InlineKeyboardButton]] = []
     for project in projects:
         title = str(project.get("project_title") or SERVICE_LABELS.get(str(project.get("service_type")), "New project"))
@@ -581,7 +586,7 @@ async def show_user_projects(update: Update, context: ContextTypes.DEFAULT_TYPE,
         lines.append(f"• <code>{escape(str(project.get('project_code') or ''))}</code> · {escape(title[:60])} · {escape(status)} · {int(project.get('progress_percent') or 0)}%")
         rows.append([_button(f"{str(project.get('project_code'))} · {title[:22]}", f"project:open:{project['id']}")])
     if not projects:
-        lines.append("You haven't created a project yet.")
+        lines.append("You don't have any active projects yet.")
     rows.extend([
         [_button("✍️ Create a Project", "user:write")],
         [_button("Main Dashboard", "user:main")],
@@ -1838,7 +1843,11 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             project = await _repo(context).cancel_draft(project_id, user.id)
             if project:
                 await _repo(context).record_event(project_id, user.id, "CANCELLED", {"source": "customer"})
-            await show_user_projects(update, context)
+            await show_user_projects(
+                update, context,
+                notice=("The canceled draft was removed from My Projects." if project
+                        else "Only an editable draft can be canceled."),
+            )
             return
         if data.startswith("project:open:"):
             project_id = _parse_project_id(parts[2])
