@@ -18,7 +18,7 @@ A Telegram bot and admin Mini App backed by Supabase and deployed on Vercel. Tel
 
 ## Supabase setup
 
-1. Create the Supabase project and apply migrations in order. Migration 010 enables the durable Telegram webhook queue. Migration 011 adds the Supabase Cron trigger for the Vercel worker. If migrations 001–010 are already applied, apply only [`migrations/011_supabase_cron_vercel_worker.sql`](migrations/011_supabase_cron_vercel_worker.sql).
+1. Create the Supabase project and apply migrations in order. Migration 010 enables the durable Telegram webhook queue. Migration 011 adds the Supabase Cron trigger for the Vercel worker. Migration 012 adds project-type-specific submission requirements. If migrations 001–011 are already applied, apply only [`migrations/012_type_specific_project_intake.sql`](migrations/012_type_specific_project_intake.sql).
 2. In Supabase Dashboard → Vault, add two secrets:
 
    - `vercel_app_url` = the production base URL, for example `https://professor-marketer-bot.vercel.app` (no path)

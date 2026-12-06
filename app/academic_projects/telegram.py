@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import logging
-import re
+from calendar import month_name, monthrange
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from html import escape
 from typing import Any
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import BadRequest, TelegramError
@@ -38,7 +39,7 @@ FIELDS = {
     "instructions": ("Project instructions", 4000, True),
     "pages_word_count": ("Pages / word count", 80, False),
     "referencing_style": ("Referencing style", 80, False),
-    "deadline": ("Deadline (YYYY-MM-DD)", 10, False),
+    "deadline": ("Deadline", 10, False),
     "additional_notes": ("Additional notes", 2000, False),
 }
 FIELD_CODES = {
@@ -79,6 +80,124 @@ STATUS_LABELS = {
     "COMPLETED": "Completed",
     "CANCELLED": "Cancelled",
 }
+
+
+def _customer_file_keys(project: dict[str, Any]) -> set[str]:
+    service_type = str(project.get("service_type") or "").upper()
+    if service_type == "RESEARCH_PAPER":
+        return {"instructions", "supporting", "research"}
+    if service_type == "RESEARCH_PROPOSAL":
+        return {"instructions"}
+    return {"instructions", "supporting"}
+
+
+def _file_prompt_label(project: dict[str, Any], key: str) -> str:
+    service_type = str(project.get("service_type") or "").upper()
+    if key == "supporting":
+        return "Proposal document" if service_type == "RESEARCH_PAPER" else "Project file"
+    if key == "research":
+        return "Recorded research data"
+    if key == "instructions":
+        return "Upload Instructions"
+    return FILE_CATEGORIES.get(key, ("", "Project file"))[1]
+
+
+def _file_category_label(project: dict[str, Any] | None, category: str) -> str:
+    service_type = str((project or {}).get("service_type") or "").upper()
+    if category == "SUPPORTING_MATERIALS":
+        return "Proposal document" if service_type == "RESEARCH_PAPER" else "Project file"
+    if category == "RESEARCH_DATA":
+        return "Recorded research data"
+    return category.replace("_", " ").title()
+
+
+def _has_customer_instructions(project: dict[str, Any], files: list[dict[str, Any]]) -> bool:
+    return bool(str(project.get("instructions") or "").strip()) or any(
+        file.get("category") == "CUSTOMER_INSTRUCTIONS" for file in files
+    )
+
+
+def _missing_required_items(project: dict[str, Any], files: list[dict[str, Any]]) -> list[str]:
+    service_type = str(project.get("service_type") or "").upper()
+    missing: list[str] = []
+    has_supporting_file = any(file.get("category") == "SUPPORTING_MATERIALS" for file in files)
+    has_research_data = any(file.get("category") == "RESEARCH_DATA" for file in files)
+
+    if service_type == "RESEARCH_PROPOSAL":
+        if not str(project.get("project_title") or "").strip():
+            missing.append("Project title")
+        if not str(project.get("academic_level") or "").strip():
+            missing.append("Academic level")
+        if not project.get("deadline"):
+            missing.append("Deadline")
+    elif service_type == "RESEARCH_PAPER":
+        if not has_supporting_file:
+            missing.append("Proposal document")
+        if not has_research_data:
+            missing.append("Recorded data")
+        if not project.get("deadline"):
+            missing.append("Deadline")
+        if not str(project.get("academic_level") or "").strip():
+            missing.append("Academic level")
+    elif not has_supporting_file:
+        missing.append("Project file")
+
+    if not _has_customer_instructions(project, files):
+        missing.append("Project instructions")
+    return missing
+
+
+def _draft_field_keys(project: dict[str, Any]) -> tuple[str, ...]:
+    service_type = str(project.get("service_type") or "").upper()
+    if service_type == "RESEARCH_PROPOSAL":
+        return ("project_title", "deadline", "academic_level", "instructions")
+    if service_type == "RESEARCH_PAPER":
+        return ("deadline", "academic_level", "instructions")
+    return ("instructions",)
+
+
+def _local_today(context: ContextTypes.DEFAULT_TYPE) -> date:
+    timezone_name = _services(context)["config"].default_timezone
+    try:
+        zone = ZoneInfo(timezone_name)
+    except Exception:
+        zone = timezone.utc
+    return datetime.now(zone).date()
+
+
+def _shift_month(year: int, month: int, offset: int) -> tuple[int, int]:
+    index = year * 12 + month - 1 + offset
+    return index // 12, index % 12 + 1
+
+
+def _deadline_calendar(project_id: str, year: int, month: int, today: date) -> InlineKeyboardMarkup:
+    first_weekday, days_in_month = monthrange(year, month)
+    current_month = date(today.year, today.month, 1)
+    selected_month = date(year, month, 1)
+    navigation: list[InlineKeyboardButton] = []
+    if selected_month > current_month:
+        previous_year, previous_month = _shift_month(year, month, -1)
+        navigation.append(_button("‹", f"project:month:{project_id}:{previous_year:04d}-{previous_month:02d}"))
+    navigation.append(_button(f"{month_name[month]} {year}", f"project:month:{project_id}:{year:04d}-{month:02d}"))
+    next_year, next_month = _shift_month(year, month, 1)
+    navigation.append(_button("›", f"project:month:{project_id}:{next_year:04d}-{next_month:02d}"))
+
+    rows: list[list[InlineKeyboardButton]] = [navigation]
+    rows.append([_button(label, "project:noop") for label in ("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")])
+    week: list[InlineKeyboardButton] = [_button("·", "project:noop") for _ in range(first_weekday)]
+    for day in range(1, days_in_month + 1):
+        selected = date(year, month, day)
+        label = str(day) if selected >= today else "·"
+        callback = f"project:date:{project_id}:{selected.isoformat()}" if selected >= today else "project:noop"
+        week.append(_button(label, callback))
+        if len(week) == 7:
+            rows.append(week)
+            week = []
+    if week:
+        week.extend(_button("·", "project:noop") for _ in range(7 - len(week)))
+        rows.append(week)
+    rows.append([_button("Cancel", f"project:open:{project_id}")])
+    return InlineKeyboardMarkup(rows)
 
 
 def _services(context: ContextTypes.DEFAULT_TYPE) -> dict[str, Any]:
@@ -161,6 +280,15 @@ def _field_value(project: dict[str, Any], key: str) -> str:
     return " ".join(str(value).split())[:72]
 
 
+def _project_title_display(project: dict[str, Any]) -> str:
+    title = str(project.get("project_title") or "").strip()
+    if title:
+        return title
+    if str(project.get("service_type") or "").upper() != "RESEARCH_PROPOSAL":
+        return "Not required for this project type"
+    return "Not set"
+
+
 def _completion(project: dict[str, Any], files: list[dict[str, Any]]) -> int:
     completed = sum(bool(project.get(key)) for key in FIELDS)
     has_instruction_file = any(file.get("category") == "CUSTOMER_INSTRUCTIONS" for file in files)
@@ -177,28 +305,44 @@ def _progress_bar(percent: int) -> str:
 def _project_dashboard_keyboard(project: dict[str, Any], files: list[dict[str, Any]], demo_mode: bool = False) -> InlineKeyboardMarkup:
     project_id = str(project["id"])
     rows: list[list[InlineKeyboardButton]] = []
-    keys = list(FIELDS)
+    keys = list(_draft_field_keys(project)) if project.get("status") == "DRAFT" else []
+    field_rows: list[list[InlineKeyboardButton]] = []
     for index in range(0, len(keys), 2):
         row = []
         for key in keys[index:index + 2]:
-            label = FIELDS[key][0]
-            value = project.get(key)
+            label = "🗓 Deadline" if key == "deadline" else FIELDS[key][0]
+            value = _has_customer_instructions(project, files) if key == "instructions" else bool(project.get(key))
             if value:
                 label = f"✅ {label}"
             row.append(_button(label, f"project:field:{project_id}:{FIELD_CODES[key]}"))
-        rows.append(row)
-    instruction_uploaded = any(file.get("category") == "CUSTOMER_INSTRUCTIONS" for file in files)
-    rows.extend([
-        [_button(("✅ " if instruction_uploaded else "📎 ") + "Upload Instructions", f"project:file:{project_id}:instructions"),
-         _button("📎 Upload Supporting Files", f"project:file:{project_id}:supporting")],
-        [_button("📊 Research Data", f"project:file:{project_id}:research"), _button("📁 My Projects", "project:list")],
-    ])
+        field_rows.append(row)
     if project.get("status") == "DRAFT":
-        completion = _completion(project, files)
-        required = bool(project.get("project_title")) and (bool(project.get("instructions")) or instruction_uploaded)
-        rows.append([_button("📨 Review & Send to Admin" if required else "➕ Add title and instructions", f"project:submit:{project_id}")])
+        file_keys = _customer_file_keys(project)
+        file_buttons: list[InlineKeyboardButton] = []
+        for key in ("supporting", "research", "instructions"):
+            if key not in file_keys:
+                continue
+            category = FILE_CATEGORIES[key][0]
+            uploaded = any(file.get("category") == category for file in files)
+            label = _file_prompt_label(project, key)
+            icon = "✅ " if uploaded else "📎 "
+            file_buttons.append(_button(f"{icon}{label}", f"project:file:{project_id}:{key}"))
+        file_rows = [file_buttons[index:index + 2] for index in range(0, len(file_buttons), 2)]
+        service_type = str(project.get("service_type") or "").upper()
+        if service_type == "RESEARCH_PAPER":
+            rows.extend(file_rows)
+            rows.extend(field_rows)
+        elif service_type == "RESEARCH_PROPOSAL":
+            rows.extend(field_rows)
+            rows.extend(file_rows)
+        else:
+            if file_rows:
+                rows.extend(file_rows[:1])
+            rows.extend(field_rows)
+            rows.extend(file_rows[1:])
+        ready = not _missing_required_items(project, files)
+        rows.append([_button("📨 Review & Send to Admin" if ready else "➕ Add required items", f"project:submit:{project_id}")])
         rows.append([_button("❌ Cancel Project", f"project:cancel:{project_id}"), _button("Main Dashboard", "user:main")])
-        # completion is included in the text, while the callback layout remains compact.
     else:
         rows.append([_button("Project Details", f"project:open:{project_id}"), _button("My Projects", "project:list")])
         if project.get("status") not in {"CANCELLED", "COMPLETED", "DELIVERED"}:
@@ -217,38 +361,39 @@ async def _show_project_dashboard(update: Update, context: ContextTypes.DEFAULT_
     service = escape(SERVICE_LABELS.get(str(project.get("service_type")), str(project.get("service_type"))))
     status = STATUS_LABELS.get(str(project.get("status")), str(project.get("status")))
     if project.get("status") == "DRAFT":
-        has_instruction_file = any(f.get("category") == "CUSTOMER_INSTRUCTIONS" for f in files)
-        provided = []
-        if project.get("project_title"):
-            provided.append("title")
-        if project.get("instructions") or has_instruction_file:
-            provided.append("instructions")
+        missing = _missing_required_items(project, files)
         supporting_count = sum(f.get("category") == "SUPPORTING_MATERIALS" for f in files)
         research_count = sum(f.get("category") == "RESEARCH_DATA" for f in files)
         materials = []
         if supporting_count:
-            materials.append(f"{supporting_count} supporting file(s)")
+            materials.append(f"{supporting_count} {_file_prompt_label(project, 'supporting').lower()}(s)")
         if research_count:
-            materials.append(f"{research_count} research file(s)")
+            materials.append(f"{research_count} recorded data file(s)")
         lines = [
             f"<b>📋 {service} · {escape(str(project.get('project_code') or ''))}</b>",
             "<b>What do you already have ready to send?</b>",
-            "Choose any button below to send a detail or upload a file. Add what you have now; you can fill in the rest later.",
-            f"Already added: {escape(', '.join(provided) if provided else 'nothing yet')}",
+            "Use the buttons to add the details and files needed for this project type.",
         ]
+        if project.get("deadline"):
+            lines.append(f"Deadline: {escape(str(project['deadline'])[:10])}")
         if materials:
             lines.append(f"Files: {escape(' · '.join(materials))}")
-        lines.append("To send this project to the admin, add a title and instructions (written text or an instruction file).")
+        if missing:
+            lines.append(f"Still needed: {escape(', '.join(missing))}")
+        else:
+            lines.append("Everything needed is ready. Send the project to the admin when you are ready.")
     else:
         percent = _completion(project, files)
         lines = [
             f"<b>📋 Project {escape(str(project.get('project_code') or ''))}</b>",
             f"Type: {service} · Status: <b>{escape(status)}</b>",
-            f"Title: {escape(str(project.get('project_title') or 'Not set'))}",
+            f"Title: {escape(_project_title_display(project))}",
             "",
             "<b>PROJECT DETAILS</b>",
         ]
         for key, (label, _limit, _required) in FIELDS.items():
+            if key == "project_title":
+                continue
             lines.append(f"{escape(label)}: {escape(_field_value(project, key))}")
         lines.extend([
             "", "<b>MATERIALS</b>",
@@ -340,13 +485,15 @@ def _detail_text(project: dict[str, Any]) -> str:
     lines = [
         f"<b>📋 {escape(str(project.get('project_code') or 'Academic project'))}</b>",
         f"Type: {escape(SERVICE_LABELS.get(str(project.get('service_type')), str(project.get('service_type'))))}",
-        f"Title: {escape(str(project.get('project_title') or 'Not provided'))}",
+        f"Title: {escape(_project_title_display(project))}",
         f"Status: <b>{escape(STATUS_LABELS.get(str(project.get('status')), str(project.get('status'))))}</b>",
         f"Progress: {int(project.get('progress_percent') or 0)}% {_progress_bar(int(project.get('progress_percent') or 0))}",
         f"Deadline: {escape(str(project.get('deadline') or 'Not specified')[:10])}",
         f"Customer Telegram ID: <code>{project.get('telegram_user_id')}</code>",
     ]
     for key, (label, _limit, _required) in FIELDS.items():
+        if key == "project_title":
+            continue
         lines.append(f"{escape(label)}: {escape(str(project.get(key) or 'Not set')[:600])}")
     if project.get("quoted_amount") is not None:
         lines.append(f"Quotation: {Decimal(str(project['quoted_amount'])):.2f} {escape(str(project.get('quote_currency') or 'ETB'))}")
@@ -414,12 +561,14 @@ async def _send_file_to_chat(
     file_row: dict[str, Any],
     *,
     project_code: str | None = None,
+    project: dict[str, Any] | None = None,
 ) -> bool:
     file_id = str(file_row.get("telegram_file_id") or "")
     if not file_id:
         return False
     prefix = f"<b>{escape(project_code)}</b> · " if project_code else ""
-    caption = f"{prefix}{escape(str(file_row.get('file_name') or 'Project file')[:180])} · {escape(str(file_row.get('category') or '').replace('_', ' ').title())}"
+    category_label = _file_category_label(project, str(file_row.get("category") or ""))
+    caption = f"{prefix}{escape(str(file_row.get('file_name') or 'Project file')[:180])} · {escape(category_label)}"
     try:
         if file_row.get("telegram_media_type") == "PHOTO":
             await context.bot.send_photo(chat_id=chat_id, photo=file_id, caption=caption, parse_mode="HTML")
@@ -454,7 +603,7 @@ async def _deliver_submission_to_admins(
                     logger.warning("Project brief could not be sent directly to an administrator", extra={"error_type": type(exc).__name__})
                     break
         for file_row in files:
-            await _send_file_to_chat(context, admin_id, file_row, project_code=project_code)
+            await _send_file_to_chat(context, admin_id, file_row, project_code=project_code, project=project)
 
 
 async def _send_files(update: Update, context: ContextTypes.DEFAULT_TYPE, project: dict[str, Any], *, category: str | None = None) -> None:
@@ -468,7 +617,7 @@ async def _send_files(update: Update, context: ContextTypes.DEFAULT_TYPE, projec
         return
     await _show(update, context, f"Sending {len(rows)} project file(s) to this private chat…", _status_keyboard(project, "ADMIN" if actor and actor.id in _services(context)["config"].admin_ids else "STAFF", _services(context)["config"].demo_mode))
     for row in rows:
-        await _send_file_to_chat(context, chat_id, row, project_code=str(project.get("project_code") or ""))
+        await _send_file_to_chat(context, chat_id, row, project_code=str(project.get("project_code") or ""), project=project)
 
 
 async def _admin_queue(update: Update, context: ContextTypes.DEFAULT_TYPE, status: str | None = None) -> None:
@@ -567,6 +716,46 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     context.user_data.pop("customer_dashboard_pending", None)
     context.user_data.pop("wallet_pending", None)
     try:
+        if data == "project:noop":
+            return
+        if data.startswith("project:month:"):
+            parts = data.split(":")
+            project_id = _parse_project_id(parts[2])
+            year, month = (int(part) for part in parts[3].split("-", 1))
+            project = await _repo(context).get_for_user(project_id, user.id)
+            if not project or project.get("status") != "DRAFT" or not 1 <= month <= 12:
+                await _show(update, context, "This project can no longer be edited.", InlineKeyboardMarkup([[_button("My Projects", "project:list")]]))
+                return
+            today = _local_today(context)
+            if date(year, month, 1) < date(today.year, today.month, 1):
+                year, month = today.year, today.month
+            current_deadline = str(project.get("deadline") or "not selected")[:10]
+            await _show(
+                update, context,
+                f"<b>Choose a deadline</b> for <code>{escape(str(project.get('project_code') or ''))}</code>\nCurrent: {escape(current_deadline)}",
+                _deadline_calendar(project_id, year, month, today),
+            )
+            return
+        if data.startswith("project:date:"):
+            parts = data.split(":")
+            project_id = _parse_project_id(parts[2])
+            selected_date = date.fromisoformat(parts[3])
+            project = await _repo(context).get_for_user(project_id, user.id)
+            if not project or project.get("status") != "DRAFT":
+                await _show(update, context, "This project can no longer be edited.", InlineKeyboardMarkup([[_button("My Projects", "project:list")]]))
+                return
+            if selected_date < _local_today(context):
+                today = _local_today(context)
+                await _show(
+                    update, context, "Choose today or a future deadline.",
+                    _deadline_calendar(project_id, today.year, today.month, today),
+                )
+                return
+            changed = await _repo(context).update_user_fields(project_id, user.id, {"deadline": selected_date.isoformat()})
+            if changed:
+                await _repo(context).record_event(project_id, user.id, "FIELD_UPDATED", {"field": "deadline"})
+                await _show_project_dashboard(update, context, changed)
+            return
         if data == "project:list":
             await show_user_projects(update, context)
             return
@@ -711,7 +900,7 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                     sent += 1
                     continue
                 try:
-                    delivered = await _send_file_to_chat(context, int(project["telegram_user_id"]), file_row)
+                    delivered = await _send_file_to_chat(context, int(project["telegram_user_id"]), file_row, project=project)
                     if not delivered or not await _repo(context).mark_file_delivered(str(file_row["id"]), datetime.now(timezone.utc)):
                         delivery_error = True
                         break
@@ -812,6 +1001,14 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 await _show(update, context, "This field can no longer be edited. Open your project list to see the latest status.", InlineKeyboardMarkup([[_button("My Projects", "project:list")]]))
                 return
             label, limit, required = FIELDS[field]
+            if field == "deadline":
+                today = _local_today(context)
+                await _show(
+                    update, context,
+                    f"<b>Choose a deadline</b> for <code>{escape(str(project.get('project_code') or ''))}</code>\nCurrent: {escape(str(project.get('deadline') or 'not selected')[:10])}",
+                    _deadline_calendar(project_id, today.year, today.month, today),
+                )
+                return
             context.user_data["academic_project_pending"] = {"kind": "field", "project_id": project_id, "field": field}
             rows = []
             if not required:
@@ -841,9 +1038,13 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 return
             project, role = await _open_project_for_actor(project_id, update, context)
             category = FILE_CATEGORIES[key][0]
+            customer_file_keys = (
+                _customer_file_keys(project) if project and project.get("status") == "DRAFT"
+                else {"instructions", "supporting", "research", "revision"}
+            )
             allowed = (
                 role == "CUSTOMER" and project and project.get("status") not in {"COMPLETED", "CANCELLED"}
-                and key in {"instructions", "supporting", "research", "revision"}
+                and key in customer_file_keys
             ) or (role == "STAFF" and key == "working" and project and project.get("status") in {"ASSIGNED", "IN_PROGRESS"}) \
                 or (role == "ADMIN" and key in {"working", "revision"}) \
                 or (role == "ADMIN" and key == "final" and project and project.get("status") == "READY_FOR_DELIVERY")
@@ -851,7 +1052,8 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 await _show(update, context, "You do not have access to upload to this project category.", InlineKeyboardMarkup([[_button("My Projects", "project:list")]]))
                 return
             context.user_data["academic_project_pending"] = {"kind": "file", "project_id": project_id, "category": category, "role": role}
-            await _show(update, context, f"Upload one document or photo for <b>{escape(FILE_CATEGORIES[key][1])}</b> in project <code>{escape(str(project.get('project_code')))}</code>.", InlineKeyboardMarkup([[_button("Cancel", f"project:open:{project_id}")]]))
+            label = _file_prompt_label(project, key) if role == "CUSTOMER" else FILE_CATEGORIES[key][1]
+            await _show(update, context, f"Upload one document or photo for <b>{escape(label)}</b> in project <code>{escape(str(project.get('project_code')))}</code>.", InlineKeyboardMarkup([[_button("Cancel", f"project:open:{project_id}")]]))
             return
         if data.startswith("project:submit:"):
             project_id = _parse_project_id(parts[2])
@@ -859,12 +1061,9 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             if not project:
                 current = await _repo(context).get_for_user(project_id, user.id)
                 files = await _repo(context).files(project_id) if current else []
-                instructions_file = any(file.get("category") == "CUSTOMER_INSTRUCTIONS" for file in files)
                 missing = []
-                if not current or not current.get("project_title"):
-                    missing.append("Project title")
-                if current and not current.get("instructions") and not instructions_file:
-                    missing.append("Project instructions or an instruction file")
+                if current:
+                    missing = _missing_required_items(current, files)
                 message = "Complete these required items before submitting: " + ", ".join(missing) + "." if missing else "This project was already submitted or could not be submitted."
                 await _show(update, context, escape(message), InlineKeyboardMarkup([[_button("Return to Project", f"project:open:{project_id}")]]))
                 return
@@ -874,7 +1073,7 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             await _notify_admins(context,
                 f"🔔 <b>New Academic Project</b>\nProject: <code>{escape(project['project_code'])}</code>\n"
                 f"Type: {escape(SERVICE_LABELS.get(str(project['service_type']), str(project['service_type'])))}\n"
-                f"Title: {escape(str(project.get('project_title') or 'Not set'))}\nCustomer Telegram ID: <code>{user.id}</code>\n"
+                f"Title: {escape(_project_title_display(project))}\nCustomer Telegram ID: <code>{user.id}</code>\n"
                 f"Customer: {escape(customer_name[:120])} · {escape(username)}\n"
                 f"Course: {escape(str(project.get('course_subject') or 'Not provided'))}\n"
                 f"University: {escape(str(project.get('university') or 'Not provided'))}\n"
@@ -979,7 +1178,7 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await _show(update, context, "That project action expired. Reopen the project menu and try again.", InlineKeyboardMarkup([[_button("My Projects", "project:list")]]))
     except Exception as exc:
         logger.exception("Academic project action failed", extra={"error_type": type(exc).__name__})
-        message = "The project feature is unavailable. Confirm migrations 007 and 008 have been applied, then try again."
+        message = "The project feature is unavailable. Confirm migrations 007, 008, and 012 have been applied, then try again."
         await _show(update, context, message, InlineKeyboardMarkup([[_button("Main Dashboard", "user:main")]]), parse_mode=None)
 
 
@@ -1010,6 +1209,14 @@ async def project_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 await reply_localized(message, "This draft is no longer editable.", user.id)
                 return True
             _label, limit, _required = FIELDS[field]
+            if field == "deadline":
+                context.user_data.pop("academic_project_pending", None)
+                today = _local_today(context)
+                await _show(
+                    update, context, "Choose the deadline using the calendar below.",
+                    _deadline_calendar(project_id, today.year, today.month, today),
+                )
+                return True
             if not raw:
                 await reply_localized(message, "Send a value, or use Skip this field in the project menu.", user.id)
                 return True
@@ -1017,14 +1224,6 @@ async def project_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 await reply_localized(message, f"Please keep this field under {limit} characters.", user.id)
                 return True
             value: Any = raw
-            if field == "deadline":
-                try:
-                    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
-                        raise ValueError("deadline must use YYYY-MM-DD")
-                    value = date.fromisoformat(raw).isoformat()
-                except ValueError:
-                    await reply_localized(message, "Use the date format YYYY-MM-DD, for example 2026-12-15.", user.id)
-                    return True
             changed = await _repo(context).update_user_fields(project_id, user.id, {field: value})
             context.user_data.pop("academic_project_pending", None)
             if changed:
@@ -1195,9 +1394,9 @@ async def project_file_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
     context.user_data.pop("academic_project_pending", None)
     if role == "CUSTOMER" and project.get("status") not in {"DRAFT", "CANCELLED"}:
-        await _notify_admins(context, f"📎 New customer file for <code>{escape(project['project_code'])}</code>: {escape(file_name[:160])} ({escape(category.replace('_', ' ').title())}).", InlineKeyboardMarkup([[_button("Open Project", f"project:admin:open:{project_id}"), _button("View Files", f"project:admin:files:{project_id}")]]))
+        await _notify_admins(context, f"📎 New customer file for <code>{escape(project['project_code'])}</code>: {escape(file_name[:160])} ({escape(_file_category_label(project, category))}).", InlineKeyboardMarkup([[_button("Open Project", f"project:admin:open:{project_id}"), _button("View Files", f"project:admin:files:{project_id}")]]))
         for admin_id in _services(context)["config"].admin_ids:
-            await _send_file_to_chat(context, admin_id, saved, project_code=str(project.get("project_code") or ""))
+            await _send_file_to_chat(context, admin_id, saved, project_code=str(project.get("project_code") or ""), project=project)
     elif role == "STAFF":
         await _notify_admins(context, f"📎 Staff uploaded a working file for <code>{escape(project['project_code'])}</code>: {escape(file_name[:160])}.", InlineKeyboardMarkup([[_button("Open Project", f"project:admin:open:{project_id}")]]))
     if role == "ADMIN":
