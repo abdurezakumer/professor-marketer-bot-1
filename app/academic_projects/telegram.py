@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from calendar import month_name, monthrange
 from datetime import date, datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from html import escape
 from typing import Any
 from uuid import UUID, uuid4
@@ -30,6 +30,10 @@ PROJECT_TYPES = {
     "other": ("Other", "OTHER"),
 }
 SERVICE_LABELS = {value[1]: value[0] for value in PROJECT_TYPES.values()}
+FIXED_ETB_PRICES = {
+    "RESEARCH_PROPOSAL": Decimal("2000.00"),
+    "RESEARCH_PAPER": Decimal("3000.00"),
+}
 FIELDS = {
     "project_title": ("Project title", 200, True),
     "course_subject": ("Course / subject", 160, False),
@@ -109,6 +113,14 @@ def _file_category_label(project: dict[str, Any] | None, category: str) -> str:
     if category == "RESEARCH_DATA":
         return "Recorded research data"
     return category.replace("_", " ").title()
+
+
+def _fixed_coin_cost(service_type: str, etb_per_coin: Decimal | None) -> Decimal | None:
+    fixed_etb = FIXED_ETB_PRICES.get(service_type.upper())
+    if not fixed_etb or not etb_per_coin or etb_per_coin <= 0:
+        return None
+    # Wallet balances have two decimal places; round up so the ETB price is covered.
+    return (fixed_etb / etb_per_coin * 100).to_integral_value(rounding=ROUND_CEILING) / Decimal("100")
 
 
 def _has_customer_instructions(project: dict[str, Any], files: list[dict[str, Any]]) -> bool:
@@ -324,7 +336,12 @@ def _progress_bar(percent: int) -> str:
     return "🟩" * blocks + "⬜" * (10 - blocks)
 
 
-def _project_dashboard_keyboard(project: dict[str, Any], files: list[dict[str, Any]], demo_mode: bool = False) -> InlineKeyboardMarkup:
+def _project_dashboard_keyboard(
+    project: dict[str, Any],
+    files: list[dict[str, Any]],
+    demo_mode: bool = False,
+    etb_per_coin: Decimal | None = None,
+) -> InlineKeyboardMarkup:
     project_id = str(project["id"])
     rows: list[list[InlineKeyboardButton]] = []
     keys = list(_draft_field_keys(project)) if project.get("status") == "DRAFT" else []
@@ -363,7 +380,18 @@ def _project_dashboard_keyboard(project: dict[str, Any], files: list[dict[str, A
             rows.extend(field_rows)
             rows.extend(file_rows[1:])
         ready = not _missing_required_items(project, files)
-        rows.append([_button("📨 Review & Send to Admin" if ready else "➕ Add required items", f"project:submit:{project_id}")])
+        service_type = str(project.get("service_type") or "").upper()
+        if service_type in FIXED_ETB_PRICES:
+            coin_cost = _fixed_coin_cost(service_type, etb_per_coin)
+            if demo_mode:
+                submit_label = "🔒 Payments disabled in demo"
+            elif coin_cost is None:
+                submit_label = "🔒 Coin rate unavailable"
+            else:
+                submit_label = f"🪙 Pay {coin_cost:.2f} coins & Send"
+        else:
+            submit_label = "📨 Review & Send to Admin"
+        rows.append([_button(submit_label if ready else "➕ Add required items", f"project:submit:{project_id}")])
         rows.append([_button("❌ Cancel Project", f"project:cancel:{project_id}"), _button("Main Dashboard", "user:main")])
     else:
         rows.append([_button("Project Details", f"project:open:{project_id}"), _button("My Projects", "project:list")])
@@ -379,6 +407,7 @@ def _project_dashboard_keyboard(project: dict[str, Any], files: list[dict[str, A
 
 async def _show_project_dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE, project: dict[str, Any]) -> None:
     files = await _repo(context).files(str(project["id"]))
+    config = _services(context)["config"]
     project_id = str(project["id"])
     service = escape(SERVICE_LABELS.get(str(project.get("service_type")), str(project.get("service_type"))))
     status = STATUS_LABELS.get(str(project.get("status")), str(project.get("status")))
@@ -398,6 +427,24 @@ async def _show_project_dashboard(update: Update, context: ContextTypes.DEFAULT_
         ]
         if project.get("deadline"):
             lines.append(f"Deadline: {escape(str(project['deadline'])[:10])}")
+        fixed_etb = FIXED_ETB_PRICES.get(str(project.get("service_type") or "").upper())
+        if fixed_etb:
+            coin_cost = _fixed_coin_cost(str(project.get("service_type") or ""), config.system_coin_topup_rate)
+            if coin_cost is None:
+                lines.append(f"Fixed price: <b>{fixed_etb:,.0f} ETB</b>. Coin conversion is not configured, so submission is unavailable.")
+            else:
+                try:
+                    balance = await _services(context)["wallet"].balance(int(project["telegram_user_id"]))
+                    balance_text = f" · available balance: {balance:.2f} coins"
+                except Exception as exc:
+                    logger.info("Project dashboard could not load system coin balance", extra={"error_type": type(exc).__name__})
+                    balance_text = ""
+                lines.append(
+                    f"Fixed price: <b>{fixed_etb:,.0f} ETB</b> · charge: <b>{coin_cost:.2f} coins</b>{balance_text}."
+                )
+                lines.append("Coins are deducted only when you submit this project to the admin.")
+            if config.demo_mode:
+                lines.append("Payments are disabled in this demo.")
         if materials:
             lines.append(f"Files: {escape(' · '.join(materials))}")
         if missing:
@@ -416,8 +463,22 @@ async def _show_project_dashboard(update: Update, context: ContextTypes.DEFAULT_
             "", f"Progress: {int(project.get('progress_percent') or 0)}% · {_progress_bar(int(project.get('progress_percent') or 0))}",
         ])
         if project.get("quoted_amount") is not None:
-            lines.append(f"Quotation: {Decimal(str(project['quoted_amount'])):.2f} {escape(str(project.get('quote_currency') or 'ETB'))}")
-    await _show(update, context, "\n".join(lines), _project_dashboard_keyboard(project, files, _services(context)["config"].demo_mode))
+            paid_coins = project.get("paid_system_coins")
+            if paid_coins is not None:
+                lines.append(
+                    f"Fixed price paid: {Decimal(str(project['quoted_amount'])):,.0f} ETB · "
+                    f"{Decimal(str(paid_coins)):.2f} system coins deducted"
+                )
+                try:
+                    balance = await _services(context)["wallet"].balance(int(project["telegram_user_id"]))
+                    lines.append(f"Remaining wallet balance: {balance:.2f} system coins")
+                except Exception as exc:
+                    logger.info("Project dashboard could not load remaining coin balance", extra={"error_type": type(exc).__name__})
+            else:
+                lines.append(f"Quotation: {Decimal(str(project['quoted_amount'])):.2f} {escape(str(project.get('quote_currency') or 'ETB'))}")
+    await _show(update, context, "\n".join(lines), _project_dashboard_keyboard(
+        project, files, config.demo_mode, config.system_coin_topup_rate,
+    ))
 
 
 async def show_user_projects(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -462,7 +523,12 @@ def _status_keyboard(project: dict[str, Any], role: str, demo_mode: bool = False
             rows.append([_button("💰 Set Quotation", f"project:admin:quote:{project_id}")])
         if status == "AWAITING_PAYMENT" and not demo_mode:
             rows.append([_button("✅ Mark Payment Received", f"project:admin:paid:{project_id}")])
-        if status in {"PAID", "ASSIGNED", "IN_PROGRESS", "REVISION_REQUESTED"}:
+        if status == "PAID":
+            rows.append([
+                _button("👥 Offer to Staff", f"project:admin:offer:{project_id}"),
+                _button("🙋 Take Project Myself", f"project:admin:selfassign:{project_id}"),
+            ])
+        elif status in {"ASSIGNED", "IN_PROGRESS", "REVISION_REQUESTED"}:
             rows.append([
                 _button("👤 Assign Staff", f"project:admin:assign:{project_id}"),
                 _button("🙋 Take Project Myself", f"project:admin:selfassign:{project_id}"),
@@ -509,7 +575,14 @@ def _detail_text(project: dict[str, Any], files: list[dict[str, Any]]) -> str:
     ]
     lines.extend(_intake_summary_lines(project, files, include_instruction_text=True))
     if project.get("quoted_amount") is not None:
-        lines.append(f"Quotation: {Decimal(str(project['quoted_amount'])):.2f} {escape(str(project.get('quote_currency') or 'ETB'))}")
+        paid_coins = project.get("paid_system_coins")
+        if paid_coins is not None:
+            lines.append(
+                f"Fixed price paid: {Decimal(str(project['quoted_amount'])):,.0f} ETB · "
+                f"{Decimal(str(paid_coins)):.2f} system coins deducted"
+            )
+        else:
+            lines.append(f"Quotation: {Decimal(str(project['quoted_amount'])):.2f} {escape(str(project.get('quote_currency') or 'ETB'))}")
     if project.get("assigned_staff_telegram_user_id"):
         lines.append(f"Assigned staff: <code>{project['assigned_staff_telegram_user_id']}</code>")
     return "\n".join(lines)
@@ -538,6 +611,50 @@ async def _notify_customer(context: ContextTypes.DEFAULT_TYPE, project: dict[str
         )
     except TelegramError as exc:
         logger.info("Academic project update could not reach its customer", extra={"error_type": type(exc).__name__})
+
+
+async def _send_project_offer(context: ContextTypes.DEFAULT_TYPE, staff_id: int, project: dict[str, Any]) -> bool:
+    project_id = str(project["id"])
+    title = str(project.get("project_title") or SERVICE_LABELS.get(str(project.get("service_type")), "Project"))
+    deadline = f"\nDeadline: {escape(str(project['deadline'])[:10])}" if project.get("deadline") else ""
+    text = (
+        f"👨‍💻 <b>New Project Offer</b>\nProject: <code>{escape(str(project.get('project_code') or ''))}</code>\n"
+        f"Type: {escape(SERVICE_LABELS.get(str(project.get('service_type')), 'Academic project'))}\n"
+        f"Title: {escape(title[:180])}{deadline}\n\nThe first staff member to accept gets the project."
+    )
+    try:
+        await context.bot.send_message(
+            chat_id=staff_id,
+            text=text,
+            reply_markup=InlineKeyboardMarkup([[
+                _button("✅ Accept Project", f"project:staff:offer:accept:{project_id}"),
+                _button("Decline", f"project:staff:offer:decline:{project_id}"),
+            ]]),
+            parse_mode="HTML",
+        )
+        return True
+    except TelegramError as exc:
+        logger.info("Project offer could not reach registered staff", extra={"error_type": type(exc).__name__})
+        return False
+
+
+async def _notify_staff_offer_taken(
+    context: ContextTypes.DEFAULT_TYPE,
+    project: dict[str, Any],
+    staff_ids: list[int],
+) -> list[int]:
+    failed: list[int] = []
+    project_code = escape(str(project.get("project_code") or "project"))
+    for staff_id in staff_ids:
+        try:
+            await context.bot.send_message(
+                chat_id=staff_id,
+                text=f"Project <code>{project_code}</code> was accepted by another staff member. It is no longer available to you.",
+                parse_mode="HTML",
+            )
+        except TelegramError:
+            failed.append(staff_id)
+    return failed
 
 
 async def _admin_project_detail(update: Update, context: ContextTypes.DEFAULT_TYPE, project: dict[str, Any]) -> None:
@@ -675,6 +792,96 @@ async def _admin_queue(update: Update, context: ContextTypes.DEFAULT_TYPE, statu
     await _show(update, context, "\n".join(lines), InlineKeyboardMarkup(buttons))
 
 
+async def _show_staff_registry(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    page: int = 0,
+) -> None:
+    staff = await _repo(context).list_staff(active=None)
+    page_size = 20
+    page_count = max(1, (len(staff) + page_size - 1) // page_size)
+    page = max(0, min(page, page_count - 1))
+    visible = staff[page * page_size:(page + 1) * page_size]
+    active_count = sum(bool(row.get("active")) for row in staff)
+    lines = ["<b>👩‍💻 Project Staff</b>", f"Active: {active_count} · Registered: {len(staff)}"]
+    buttons: list[list[InlineKeyboardButton]] = []
+    for row in visible:
+        staff_id = int(row["telegram_user_id"])
+        display_name = str(row.get("display_name") or "").strip() or f"Telegram ID {staff_id}"
+        state = "ACTIVE" if row.get("active") else "DISABLED"
+        lines.append(f"• {escape(display_name[:100])} · <code>{staff_id}</code> · {state}")
+        action = "disable" if row.get("active") else "enable"
+        label = f"⏸ Disable · {display_name}" if row.get("active") else f"▶️ Enable · {display_name}"
+        buttons.append([_button(label[:60], f"project:admin:staff:{action}:{staff_id}:{page}")])
+    if not staff:
+        lines.append("No project staff registered yet.")
+    buttons.append([_button("➕ Register Staff", "project:admin:staff:add")])
+    if page > 0 or page + 1 < page_count:
+        navigation: list[InlineKeyboardButton] = []
+        if page > 0:
+            navigation.append(_button("‹ Previous", f"project:admin:staff:page:{page - 1}"))
+        if page + 1 < page_count:
+            navigation.append(_button("Next ›", f"project:admin:staff:page:{page + 1}"))
+        buttons.append(navigation)
+    buttons.extend([
+        [_button("📋 Project Queue", "project:admin:list")],
+        [_button("Admin Dashboard", "mkt:main")],
+    ])
+    lines.append("Staff must open the bot with /start before Telegram can deliver project offers.")
+    await _show(update, context, "\n".join(lines), InlineKeyboardMarkup(buttons))
+
+
+async def _show_staff_offer_picker(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    project: dict[str, Any],
+    page: int = 0,
+) -> None:
+    project_id = str(project["id"])
+    staff = await _repo(context).list_staff(active=True)
+    state = context.user_data.get("academic_staff_offer_selection")
+    selected = set(state.get("selected_ids", [])) if isinstance(state, dict) and state.get("project_id") == project_id else set()
+    candidate_ids = [int(row["telegram_user_id"]) for row in staff]
+    context.user_data["academic_staff_offer_selection"] = {
+        "project_id": project_id,
+        "selected_ids": list(selected.intersection(candidate_ids)),
+        "candidate_ids": candidate_ids,
+    }
+    selected = set(context.user_data["academic_staff_offer_selection"]["selected_ids"])
+    if not staff:
+        await _show(update, context, "No active staff are registered yet. Register staff from the admin dashboard first.", InlineKeyboardMarkup([
+            [_button("👩‍💻 Project Staff", "project:admin:staff")],
+            [_button("Back to Project", f"project:admin:open:{project_id}")],
+        ]))
+        return
+    page_size = 20
+    page_count = max(1, (len(staff) + page_size - 1) // page_size)
+    page = max(0, min(page, page_count - 1))
+    visible = staff[page * page_size:(page + 1) * page_size]
+    lines = [
+        f"<b>Offer {escape(str(project.get('project_code') or 'project'))} to staff</b>",
+        "Select one or more staff. The first to accept gets the project.",
+        f"Selected: {len(selected)} · Page {page + 1}/{page_count}",
+    ]
+    buttons: list[list[InlineKeyboardButton]] = []
+    for index, row in enumerate(visible, start=page * page_size):
+        staff_id = int(row["telegram_user_id"])
+        name = str(row.get("display_name") or "").strip() or f"Telegram ID {staff_id}"
+        mark = "✅" if staff_id in selected else "⬜"
+        lines.append(f"{mark} {escape(name[:100])}")
+        buttons.append([_button(f"{mark} {name}"[:60], f"project:ot:{project_id}:{index}")])
+    if page > 0 or page + 1 < page_count:
+        navigation: list[InlineKeyboardButton] = []
+        if page > 0:
+            navigation.append(_button("‹ Previous", f"project:op:{project_id}:{page - 1}"))
+        if page + 1 < page_count:
+            navigation.append(_button("Next ›", f"project:op:{project_id}:{page + 1}"))
+        buttons.append(navigation)
+    buttons.append([_button(f"📨 Send Offer to {len(selected)} Staff", f"project:os:{project_id}")])
+    buttons.append([_button("Back to Project", f"project:admin:open:{project_id}")])
+    await _show(update, context, "\n".join(lines), InlineKeyboardMarkup(buttons))
+
+
 async def staff_projects_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if not user or not update.effective_message:
@@ -691,6 +898,8 @@ async def staff_projects_command(update: Update, context: ContextTypes.DEFAULT_T
         buttons.append([_button(f"{project.get('project_code')} · {label[:20]}", f"project:staff:open:{project['id']}")])
     if not rows:
         lines.append("No active projects are assigned to your Telegram account.")
+    if await _repo(context).is_active_staff(user.id):
+        buttons.append([_button("📬 Project Offers", "project:staff:offers")])
     if update.callback_query:
         await _show(update, context, "\n".join(lines), InlineKeyboardMarkup(buttons) if buttons else None)
     else:
@@ -698,6 +907,56 @@ async def staff_projects_command(update: Update, context: ContextTypes.DEFAULT_T
         keyboard = translate_markup(InlineKeyboardMarkup(buttons) if buttons else None, user.id)
         sent = await update.effective_message.reply_text(content, reply_markup=keyboard, parse_mode="HTML")
         context.user_data["academic_project_menu"] = (sent.chat_id, sent.message_id)
+
+
+async def staff_offers_command(update: Update, context: ContextTypes.DEFAULT_TYPE, page: int = 0) -> None:
+    user = update.effective_user
+    if not user:
+        return
+    if not update.effective_chat or update.effective_chat.type != "private":
+        if update.effective_message:
+            await reply_localized(update.effective_message, "Open staff offers in a private chat with the bot.", user.id)
+        return
+    if not await _repo(context).is_active_staff(user.id):
+        await _show(update, context, "Your Telegram account is not registered as active project staff.", InlineKeyboardMarkup([
+            [_button("My Assigned Projects", "project:staff:list")],
+        ]))
+        return
+    offers = await _repo(context).pending_offers_for_staff(user.id)
+    page_size = 10
+    page_count = max(1, (len(offers) + page_size - 1) // page_size)
+    page = max(0, min(page, page_count - 1))
+    visible_offers = offers[page * page_size:(page + 1) * page_size]
+    lines = [f"<b>📬 Project Offers · {page + 1}/{page_count}</b>"]
+    buttons: list[list[InlineKeyboardButton]] = []
+    for offer in visible_offers:
+        project = await _repo(context).get_for_admin(str(offer["project_id"]))
+        if not project or project.get("status") != "PAID" or project.get("assigned_staff_telegram_user_id") is not None:
+            continue
+        title = str(project.get("project_title") or SERVICE_LABELS.get(str(project.get("service_type")), "Project"))
+        deadline = f" · Deadline {escape(str(project['deadline'])[:10])}" if project.get("deadline") else ""
+        lines.append(
+            f"• <code>{escape(str(project.get('project_code') or ''))}</code> · "
+            f"{escape(SERVICE_LABELS.get(str(project.get('service_type')), 'Project'))} · {escape(title[:100])}{deadline}"
+        )
+        buttons.append([
+            _button("✅ Accept", f"project:staff:offer:accept:{project['id']}"),
+            _button("Decline", f"project:staff:offer:decline:{project['id']}"),
+        ])
+    if not buttons:
+        lines.append("No project offers are waiting for you.")
+    if page > 0 or page + 1 < page_count:
+        navigation: list[InlineKeyboardButton] = []
+        if page > 0:
+            navigation.append(_button("‹ Previous", f"project:staff:offers:{page - 1}"))
+        if page + 1 < page_count:
+            navigation.append(_button("Next ›", f"project:staff:offers:{page + 1}"))
+        buttons.append(navigation)
+    buttons.extend([
+        [_button("📋 My Assigned Projects", "project:staff:list")],
+        [_button("Main Dashboard", "user:main")],
+    ])
+    await _show(update, context, "\n".join(lines), InlineKeyboardMarkup(buttons))
 
 
 async def project_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -807,6 +1066,36 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 return
             await _admin_queue(update, context, data.rsplit(":", 1)[1])
             return
+        if data == "project:admin:staff":
+            if not admin:
+                return
+            await _show_staff_registry(update, context)
+            return
+        if data.startswith("project:admin:staff:page:"):
+            if not admin:
+                return
+            await _show_staff_registry(update, context, int(data.rsplit(":", 1)[1]))
+            return
+        if data == "project:admin:staff:add":
+            if not admin:
+                return
+            context.user_data["academic_project_pending"] = {"kind": "register_staff"}
+            await _show(
+                update, context,
+                "Send the staff member's Telegram numeric ID. Optional: add a display name after a pipe, for example <code>123456789 | Hana</code>. They must open this bot with /start to receive offers.",
+                InlineKeyboardMarkup([[_button("Cancel", "project:admin:staff")]]),
+            )
+            return
+        if data.startswith("project:admin:staff:disable:") or data.startswith("project:admin:staff:enable:"):
+            if not admin:
+                return
+            parts = data.split(":")
+            active = parts[3] == "enable"
+            staff_id = int(parts[4])
+            page = int(parts[5]) if len(parts) > 5 else 0
+            await _repo(context).set_staff_active(staff_id, active)
+            await _show_staff_registry(update, context, page)
+            return
         if data.startswith("project:type:"):
             key = data.rsplit(":", 1)[1]
             if key not in PROJECT_TYPES:
@@ -825,6 +1114,97 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             return
 
         parts = data.split(":")
+        if data.startswith("project:admin:offer:"):
+            if not admin:
+                return
+            project_id = _parse_project_id(parts[3])
+            project = await _repo(context).get_for_admin(project_id)
+            if not project or project.get("status") != "PAID" or project.get("assigned_staff_telegram_user_id") is not None:
+                await _show(update, context, "Only a paid, unassigned project can be offered to staff.", InlineKeyboardMarkup([[_button("Project Queue", "project:admin:list")]]))
+                return
+            context.user_data["academic_staff_offer_selection"] = {"project_id": project_id, "selected_ids": []}
+            await _show_staff_offer_picker(update, context, project)
+            return
+        if data.startswith("project:ot:"):
+            project_id = _parse_project_id(parts[2])
+            project = await _repo(context).get_for_admin(project_id) if admin else None
+            state = context.user_data.get("academic_staff_offer_selection")
+            if not project or project.get("status") != "PAID" or not isinstance(state, dict) or state.get("project_id") != project_id:
+                return
+            index = int(parts[3])
+            staff = await _repo(context).list_staff(active=True)
+            if index < 0 or index >= len(staff):
+                await _show_staff_offer_picker(update, context, project)
+                return
+            staff_id = int(staff[index]["telegram_user_id"])
+            selected = set(int(value) for value in state.get("selected_ids", []))
+            if staff_id in selected:
+                selected.remove(staff_id)
+            else:
+                selected.add(staff_id)
+            state["selected_ids"] = list(selected)
+            await _show_staff_offer_picker(update, context, project, index // 20)
+            return
+        if data.startswith("project:op:"):
+            project_id = _parse_project_id(parts[2])
+            project = await _repo(context).get_for_admin(project_id) if admin else None
+            state = context.user_data.get("academic_staff_offer_selection")
+            if project and project.get("status") == "PAID" and isinstance(state, dict) and state.get("project_id") == project_id:
+                await _show_staff_offer_picker(update, context, project, int(parts[3]))
+            return
+        if data.startswith("project:os:"):
+            project_id = _parse_project_id(parts[2])
+            state = context.user_data.get("academic_staff_offer_selection")
+            project = await _repo(context).get_for_admin(project_id) if admin else None
+            if not project or project.get("status") != "PAID" or not isinstance(state, dict) or state.get("project_id") != project_id:
+                return
+            staff_ids = [int(value) for value in state.get("selected_ids", [])]
+            result = await _repo(context).offer_to_staff(project_id, user.id, staff_ids)
+            if result.get("outcome") != "OFFERED":
+                await _show(update, context, "No offers were sent. Check that active staff are selected and the project is still unassigned.", _status_keyboard(project, "ADMIN", config.demo_mode))
+                return
+            offered_ids = [int(value) for value in result.get("staff_ids", [])]
+            sent_ids: list[int] = []
+            failed_ids: list[int] = []
+            project = await _repo(context).get_for_admin(project_id) or project
+            for staff_id in offered_ids:
+                if await _send_project_offer(context, staff_id, project):
+                    sent_ids.append(staff_id)
+                else:
+                    failed_ids.append(staff_id)
+            context.user_data.pop("academic_staff_offer_selection", None)
+            if failed_ids:
+                failed_list = ", ".join(str(value) for value in failed_ids)
+                await _notify_admins(context, f"Offers were recorded but Telegram could not message staff IDs: <code>{failed_list}</code>. Ask them to start the bot, then use /staffoffers.")
+            await _show(update, context, f"Project offer sent to {len(sent_ids)} staff member(s). The first to accept receives the assignment.", _status_keyboard(project, "ADMIN", config.demo_mode))
+            return
+        if data == "project:staff:offers" or data.startswith("project:staff:offers:"):
+            await staff_offers_command(update, context, int(parts[3]) if len(parts) > 3 else 0)
+            return
+        if data.startswith("project:staff:offer:"):
+            action = parts[3]
+            project_id = _parse_project_id(parts[4])
+            if action not in {"accept", "decline"} or not await _repo(context).is_active_staff(user.id):
+                await _show(update, context, "This staff offer is no longer available to your account.", InlineKeyboardMarkup([[_button("Project Offers", "project:staff:offers")]]))
+                return
+            result = await _repo(context).respond_to_staff_offer(project_id, user.id, action == "accept")
+            outcome = str(result.get("outcome") or "")
+            if outcome == "ACCEPTED" and isinstance(result.get("project"), dict):
+                project = result["project"]
+                taken_ids = [int(value) for value in result.get("taken_staff_ids", [])]
+                failed_ids = await _notify_staff_offer_taken(context, project, taken_ids)
+                if failed_ids:
+                    await _notify_admins(context, f"Telegram could not deliver the unavailable-offer notice for project <code>{escape(project['project_code'])}</code> to staff IDs: <code>{', '.join(str(value) for value in failed_ids)}</code>. Their old offer buttons will still resolve safely.")
+                await _notify_customer(context, project, f"A staff member accepted project <b>{escape(project['project_code'])}</b>. Work will begin shortly.")
+                await _notify_admins(context, f"✅ Staff member <code>{user.id}</code> accepted project <code>{escape(project['project_code'])}</code>.", InlineKeyboardMarkup([[_button("Open Project", f"project:admin:open:{project_id}")]]))
+                await _staff_project_detail(update, context, project)
+            elif outcome == "DECLINED":
+                await _show(update, context, "You declined this project offer.", InlineKeyboardMarkup([[_button("Other Project Offers", "project:staff:offers"), _button("My Projects", "project:staff:list")]]))
+            elif outcome == "TAKEN":
+                await _show(update, context, "Another staff member accepted this project first. It is no longer available.", InlineKeyboardMarkup([[_button("Other Project Offers", "project:staff:offers")]]))
+            else:
+                await _show(update, context, "This project offer is no longer active.", InlineKeyboardMarkup([[_button("Other Project Offers", "project:staff:offers")]]))
+            return
         if data.startswith("project:admin:open:"):
             if not admin:
                 return
@@ -893,21 +1273,10 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             current = await _repo(context).get_for_admin(project_id)
             if not current or current.get("status") not in {"PAID", "ASSIGNED", "IN_PROGRESS", "REVISION_REQUESTED"}:
                 return
-            patch: dict[str, Any] = {
-                "status": "IN_PROGRESS",
-                "assigned_staff_telegram_user_id": user.id,
-            }
-            if current.get("status") == "REVISION_REQUESTED":
-                patch["progress_percent"] = 90
-            previous_staff = current.get("assigned_staff_telegram_user_id")
-            project = await _repo(context).update_admin(
-                project_id,
-                patch,
-                user.id,
-                "ADMIN_SELF_ASSIGNED",
-                {"previous_assignee_telegram_user_id": previous_staff},
-            )
+            result = await _repo(context).take_as_admin(project_id, user.id)
+            project = result.get("project") if result.get("outcome") == "ASSIGNED" else None
             if project:
+                previous_staff = result.get("previous_staff_id")
                 if previous_staff and str(previous_staff) != str(user.id):
                     try:
                         await context.bot.send_message(
@@ -917,6 +1286,10 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                         )
                     except (TelegramError, TypeError, ValueError):
                         logger.info("Previous project assignee could not be notified about reassignment")
+                taken_ids = [int(value) for value in result.get("taken_staff_ids", [])]
+                failed_ids = await _notify_staff_offer_taken(context, project, taken_ids)
+                if failed_ids:
+                    await _notify_admins(context, f"Telegram could not deliver the unavailable-offer notice for project <code>{escape(project['project_code'])}</code> to staff IDs: <code>{', '.join(str(value) for value in failed_ids)}</code>.")
                 await _notify_customer(context, project, f"An administrator is handling project <b>{escape(project['project_code'])}</b> directly. You will receive progress updates here.")
                 await _admin_project_detail(update, context, project)
             return
@@ -1166,9 +1539,54 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             return
         if data.startswith("project:submit:"):
             project_id = _parse_project_id(parts[2])
-            project = await _repo(context).submit(project_id, user.id)
+            current = await _repo(context).get_for_user(project_id, user.id)
+            if not current or current.get("status") != "DRAFT":
+                await _show(update, context, "This project was already submitted or is no longer editable.", InlineKeyboardMarkup([[_button("My Projects", "project:list")]]))
+                return
+            service_type = str(current.get("service_type") or "").upper()
+            fixed_etb = FIXED_ETB_PRICES.get(service_type)
+            fixed_payment_result: dict[str, Any] | None = None
+            if fixed_etb is not None:
+                if config.demo_mode:
+                    await _show(update, context, "Project coin payments are disabled in this free personal demo. No coins were deducted.", InlineKeyboardMarkup([[_button("Main Dashboard", "user:main")]]))
+                    return
+                coin_rate = config.system_coin_topup_rate
+                if coin_rate is None:
+                    await _show(update, context, "The coin-to-ETB conversion is not configured. No coins were deducted; contact the administrator.", InlineKeyboardMarkup([[_button("My Project", f"project:open:{project_id}"), _button("Main Dashboard", "user:main")]]))
+                    return
+                fixed_payment_result = await _repo(context).submit_fixed_price_with_coins(
+                    project_id,
+                    user.id,
+                    coin_rate,
+                    config.max_referral_reward_percentage,
+                    config.referral_risk_review_enabled,
+                )
+                outcome = str(fixed_payment_result.get("outcome") or "")
+                if outcome == "INSUFFICIENT_BALANCE":
+                    balance = Decimal(str(fixed_payment_result.get("balance") or 0))
+                    required = Decimal(str(fixed_payment_result.get("required_coins") or 0))
+                    await _show(update, context,
+                        f"This project costs <b>{fixed_etb:,.0f} ETB</b> ({required:.2f} system coins). Your balance is {balance:.2f} coins, so nothing was deducted.",
+                        InlineKeyboardMarkup([[_button("💼 Top Up Coins", "wallet:home")], [_button("Return to Project", f"project:open:{project_id}")]]))
+                    return
+                if outcome == "INCOMPLETE":
+                    files = await _repo(context).files(project_id)
+                    missing = _missing_required_items(current, files)
+                    message = "Complete these required items before submitting: " + ", ".join(missing) + "." if missing else "Complete the required project details before submitting."
+                    await _show(update, context, escape(message), InlineKeyboardMarkup([[_button("Return to Project", f"project:open:{project_id}")]]))
+                    return
+                if outcome == "ALREADY_SUBMITTED":
+                    existing = fixed_payment_result.get("project")
+                    if isinstance(existing, dict):
+                        await _show_project_dashboard(update, context, existing)
+                    return
+                if outcome != "PAID" or not isinstance(fixed_payment_result.get("project"), dict):
+                    raise RuntimeError(f"Fixed-price project submission failed: {outcome or 'unknown'}")
+                project = fixed_payment_result["project"]
+                await _services(context)["referrals"].notify_project_payment_reward(fixed_payment_result.get("commission"))
+            else:
+                project = await _repo(context).submit(project_id, user.id)
             if not project:
-                current = await _repo(context).get_for_user(project_id, user.id)
                 files = await _repo(context).files(project_id) if current else []
                 missing = []
                 if current:
@@ -1187,7 +1605,11 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 f"Customer: {escape(customer_name[:120])} · {escape(username)}",
                 *_intake_summary_lines(project, files),
                 f"Attachments: {len(files)} · files are stored privately in the project channel",
-                "Status: Submitted",
+                (
+                    f"Fixed price paid: {Decimal(str(project.get('quoted_amount') or fixed_etb)):.2f} ETB · "
+                    f"{Decimal(str(project.get('paid_system_coins') or 0)):.2f} coins"
+                    if project.get("paid_system_coins") is not None else "Status: Submitted"
+                ),
             ]
             await _notify_admins(context,
                 "\n".join(notice_lines),
@@ -1286,7 +1708,7 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await _show(update, context, "That project action expired. Reopen the project menu and try again.", InlineKeyboardMarkup([[_button("My Projects", "project:list")]]))
     except Exception as exc:
         logger.exception("Academic project action failed", extra={"error_type": type(exc).__name__})
-        message = "The project feature is unavailable. Confirm migrations 007, 008, and 012 have been applied, then try again."
+        message = "The project feature is unavailable. Confirm migrations 007, 008, 012, and 013 have been applied, then try again."
         await _show(update, context, message, InlineKeyboardMarkup([[_button("Main Dashboard", "user:main")]]), parse_mode=None)
 
 
@@ -1306,6 +1728,39 @@ async def project_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
     raw = (message.text or "").strip()
     project_id = str(pending.get("project_id") or "")
     try:
+        if kind == "register_staff":
+            if user.id not in _services(context)["config"].admin_ids:
+                context.user_data.pop("academic_project_pending", None)
+                return True
+            id_text, separator, name_text = raw.partition("|")
+            id_text = id_text.strip()
+            display_name = name_text.strip() if separator else ""
+            if not id_text.isdigit() or len(id_text) > 19 or not 0 < int(id_text) <= 9_223_372_036_854_775_807:
+                await reply_localized(message, "Send a valid numeric Telegram ID, optionally followed by | and a display name.", user.id)
+                return True
+            staff_id = int(id_text)
+            if staff_id in _services(context)["config"].admin_ids:
+                await reply_localized(message, "This Telegram account is already an administrator and can take projects directly.", user.id)
+                return True
+            if len(display_name) > 120:
+                await reply_localized(message, "Keep the staff display name under 120 characters.", user.id)
+                return True
+            saved = await _repo(context).register_staff(staff_id, display_name, user.id)
+            if not saved:
+                await reply_localized(message, "Staff registration could not be saved. Please retry.", user.id)
+                return True
+            context.user_data.pop("academic_project_pending", None)
+            try:
+                await context.bot.send_message(
+                    chat_id=staff_id,
+                    text="You have been registered as project staff. Open this bot with /start, then use /staffoffers to accept project assignments.",
+                )
+                notice = f"Registered staff <code>{staff_id}</code>. They were sent the staff instructions."
+            except TelegramError:
+                notice = f"Registered staff <code>{staff_id}</code>. Ask them to open this bot with /start before you send project offers."
+            await reply_localized(message, notice, user.id)
+            await _show_staff_registry(update, context)
+            return True
         if kind == "field":
             field = str(pending.get("field") or "")
             if field not in FIELDS:
@@ -1373,9 +1828,9 @@ async def project_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 return True
             staff_id = int(raw)
             project = await _repo(context).get_for_admin(project_id)
-            if not project or project.get("status") not in {"PAID", "ASSIGNED", "IN_PROGRESS", "REVISION_REQUESTED"}:
+            if not project or project.get("status") not in {"ASSIGNED", "IN_PROGRESS", "REVISION_REQUESTED"}:
                 context.user_data.pop("academic_project_pending", None)
-                await reply_localized(message, "Confirm payment before assigning the project.", user.id)
+                await reply_localized(message, "This project is not available for manual reassignment. Offer an unassigned paid project to registered staff first.", user.id)
                 return True
             assigned_status = "IN_PROGRESS" if project.get("status") == "REVISION_REQUESTED" else "ASSIGNED"
             assignment_patch = {"status": assigned_status, "assigned_staff_telegram_user_id": staff_id}
@@ -1533,3 +1988,4 @@ def register_academic_project_handlers(application: Application) -> None:
     application.add_handler(CallbackQueryHandler(project_callback, pattern=r"^project:"))
     application.add_handler(CommandHandler("projects", project_command))
     application.add_handler(CommandHandler("staffprojects", staff_projects_command))
+    application.add_handler(CommandHandler("staffoffers", staff_offers_command))

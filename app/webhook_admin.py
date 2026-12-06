@@ -39,6 +39,7 @@ async def _run(action: str) -> int:
                 BotCommand("health", "Admin system health check"),
                 BotCommand("projects", "Open your academic projects"),
                 BotCommand("staffprojects", "Open projects assigned to you"),
+                BotCommand("staffoffers", "Review and accept project offers"),
             ])
         elif action == "delete":
             await bot.delete_webhook(drop_pending_updates=False)

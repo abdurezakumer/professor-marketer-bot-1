@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
@@ -62,6 +63,85 @@ class AcademicProjectRepository:
         if status:
             query = query.eq("status", status)
         return result_rows(await self.db.execute(query.order("created_at", desc=True).limit(max(1, min(limit, 50)))))
+
+    async def register_staff(self, telegram_user_id: int, display_name: str, registered_by: int) -> dict[str, Any] | None:
+        return result_one(await self.db.execute(
+            self.db.client.table("academic_project_staff").upsert({
+                "telegram_user_id": telegram_user_id,
+                "display_name": display_name[:120],
+                "active": True,
+                "registered_by": registered_by,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }, on_conflict="telegram_user_id").select("*")
+        ))
+
+    async def list_staff(self, active: bool | None = True, limit: int = 100) -> list[dict[str, Any]]:
+        query = self.db.client.table("academic_project_staff").select(
+            "telegram_user_id,display_name,active,created_at"
+        )
+        if active is not None:
+            query = query.eq("active", active)
+        return result_rows(await self.db.execute(
+            query.order("created_at", desc=False).limit(max(1, min(limit, 200)))
+        ))
+
+    async def set_staff_active(self, telegram_user_id: int, active: bool) -> dict[str, Any] | None:
+        return result_one(await self.db.execute(
+            self.db.client.table("academic_project_staff").update({
+                "active": active, "updated_at": datetime.now(timezone.utc).isoformat(),
+            }).eq("telegram_user_id", telegram_user_id).select("telegram_user_id,display_name,active")
+        ))
+
+    async def is_active_staff(self, telegram_user_id: int) -> bool:
+        row = result_one(await self.db.execute(
+            self.db.client.table("academic_project_staff").select("telegram_user_id")
+            .eq("telegram_user_id", telegram_user_id).eq("active", True).limit(1)
+        ))
+        return bool(row)
+
+    async def pending_offers_for_staff(self, telegram_user_id: int, limit: int = 50) -> list[dict[str, Any]]:
+        return result_rows(await self.db.execute(
+            self.db.client.table("academic_project_staff_offers")
+            .select("project_id,offered_at")
+            .eq("staff_telegram_user_id", telegram_user_id).eq("status", "PENDING")
+            .order("offered_at", desc=True).limit(max(1, min(limit, 100)))
+        ))
+
+    async def offer_to_staff(self, project_id: str, admin_id: int, staff_ids: list[int]) -> dict[str, Any]:
+        return result_one(await self.db.rpc("offer_academic_project_to_staff", {
+            "p_project": project_id,
+            "p_admin": admin_id,
+            "p_staff_ids": staff_ids,
+        })) or {"outcome": "NO_ACTIVE_STAFF", "staff_ids": []}
+
+    async def respond_to_staff_offer(self, project_id: str, staff_id: int, accept: bool) -> dict[str, Any]:
+        return result_one(await self.db.rpc("respond_academic_project_offer", {
+            "p_project": project_id,
+            "p_staff": staff_id,
+            "p_accept": accept,
+        })) or {"outcome": "OFFER_NOT_FOUND"}
+
+    async def submit_fixed_price_with_coins(
+        self,
+        project_id: str,
+        telegram_user_id: int,
+        etb_per_coin: Decimal,
+        max_reward_percentage: Decimal | float,
+        risk_review_enabled: bool,
+    ) -> dict[str, Any]:
+        return result_one(await self.db.rpc("academic_project_submit_fixed_coin_payment", {
+            "p_project": project_id,
+            "p_telegram_user_id": telegram_user_id,
+            "p_etb_per_coin": str(etb_per_coin),
+            "p_max_reward_percentage": str(max_reward_percentage),
+            "p_risk_review_enabled": risk_review_enabled,
+        })) or {"outcome": "NOT_FOUND"}
+
+    async def take_as_admin(self, project_id: str, admin_id: int) -> dict[str, Any]:
+        return result_one(await self.db.rpc("admin_take_academic_project", {
+            "p_project": project_id,
+            "p_admin": admin_id,
+        })) or {"outcome": "PROJECT_UNAVAILABLE"}
 
     async def update_user_fields(self, project_id: str, telegram_user_id: int, patch: dict[str, Any]) -> dict[str, Any] | None:
         patch = {**patch, "updated_at": datetime.now(timezone.utc).isoformat()}

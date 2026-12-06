@@ -83,6 +83,7 @@ def _main_keyboard() -> InlineKeyboardMarkup:
         [_button("Coin Top-Ups", "walletadmin:home"), _button("Referral", "refadmin:home")],
         [_button("CRM & Customers", "crma:home")],
         [_button("📋 Academic Projects", "project:admin:list")],
+        [_button("👩‍💻 Project Staff", "project:admin:staff")],
     ]
     return InlineKeyboardMarkup(rows)
 
@@ -100,6 +101,16 @@ def _customer_dashboard_keyboard() -> InlineKeyboardMarkup:
         [_button("📁 My Files", "user:files"), _button("👥 Referrals", "ref:home")],
         [_button("⚙️ Settings", "crm:prefs"), _button("🆘 Help & Support", "user:help")],
     ])
+
+
+async def _customer_dashboard_keyboard_for(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> InlineKeyboardMarkup:
+    rows = [list(row) for row in _customer_dashboard_keyboard().inline_keyboard]
+    try:
+        if await _services(context)["academic_projects"].is_active_staff(user_id):
+            rows.append([_button("📬 Project Offers", "project:staff:offers")])
+    except Exception as exc:
+        logger.info("Could not check project staff dashboard access", extra={"error_type": type(exc).__name__})
+    return InlineKeyboardMarkup(rows)
 
 
 async def _customer_referral_rows(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> list[dict[str, Any]] | None:
@@ -266,7 +277,8 @@ async def _complete_start(update: Update, context: ContextTypes.DEFAULT_TYPE, st
         await _present_start_dashboard(update, context, dashboard_text, _admin_dashboard_keyboard(config))
     elif chat and chat.type == "private":
         dashboard_text = await _customer_dashboard_text(context, user, welcome_text) if user else "Main Dashboard"
-        await _present_start_dashboard(update, context, dashboard_text, _customer_dashboard_keyboard())
+        keyboard = await _customer_dashboard_keyboard_for(context, user.id) if user else _customer_dashboard_keyboard()
+        await _present_start_dashboard(update, context, dashboard_text, keyboard)
     else:
         await _present(update, welcome_text, parse_mode=None)
 
@@ -294,7 +306,7 @@ async def user_dashboard_callback(update: Update, context: ContextTypes.DEFAULT_
         context.user_data.pop("wallet_pending", None)
     if data == "user:main":
         context.user_data.pop("customer_dashboard_pending", None)
-        await _present(update, await _customer_dashboard_text(context, user), _customer_dashboard_keyboard(), parse_mode=None)
+        await _present(update, await _customer_dashboard_text(context, user), await _customer_dashboard_keyboard_for(context, user.id), parse_mode=None)
     elif data == "user:wallet":
         context.user_data.pop("customer_dashboard_pending", None)
         context.user_data.pop("wallet_pending", None)
@@ -320,7 +332,7 @@ async def user_dashboard_callback(update: Update, context: ContextTypes.DEFAULT_
     elif data in {"user:support", "user:cancel"}:
         if data == "user:cancel":
             context.user_data.pop("customer_dashboard_pending", None)
-            await _present(update, await _customer_dashboard_text(context, user), _customer_dashboard_keyboard(), parse_mode=None)
+            await _present(update, await _customer_dashboard_text(context, user), await _customer_dashboard_keyboard_for(context, user.id), parse_mode=None)
         else:
             context.user_data["customer_dashboard_pending"] = "support_request"
             await _present(
@@ -620,7 +632,7 @@ async def channel_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_message:
-        await update.effective_message.reply_text(translate("Use /start to open the bot, /projects to view your academic projects, /preferences to manage optional follow-up messages, or /referrals to view your automatic referral link and rewards. Assigned staff can use /staffprojects. Administrators can open content management with /admin, referral management with /referraladmin, and customer records with /crm.", update.effective_user.id if update.effective_user else None))
+        await update.effective_message.reply_text(translate("Use /start to open the bot, /projects to view your academic projects, /preferences to manage optional follow-up messages, or /referrals to view your automatic referral link and rewards. Registered staff can use /staffoffers and /staffprojects. Administrators can open content management with /admin, referral management with /referraladmin, and customer records with /crm.", update.effective_user.id if update.effective_user else None))
 
 
 async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1184,7 +1196,7 @@ async def _handle_customer_dashboard_input(update: Update, context: ContextTypes
         confirmation = "Your writing request was sent to the team. They will follow up in this chat." if kind == "writing_request" else "Your support question was sent to the team. They will follow up in this chat."
     else:
         confirmation = "The team could not be reached right now. Please try again later from Help & Support."
-    await reply_localized(message, confirmation, user.id, reply_markup=_customer_dashboard_keyboard(), disable_web_page_preview=True)
+    await reply_localized(message, confirmation, user.id, reply_markup=await _customer_dashboard_keyboard_for(context, user.id), disable_web_page_preview=True)
     return True
 
 

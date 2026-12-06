@@ -14,11 +14,11 @@ A Telegram bot and admin Mini App backed by Supabase and deployed on Vercel. Tel
 - Customer dashboard with Wallet, Start Writing, My Files, Referrals, language settings, and help. Academic project drafts and files persist in Supabase.
 - CRM follow-ups, queued Telegram updates, pending membership checks, and channel publishing are processed by the one-shot worker invoked on a Supabase Cron schedule.
 - Referral and coin-payment workflows use provider receipt checks, manual admin review, and separate ledgers. Configure payment receiver and referral encryption settings before enabling live use.
-- Academic project uploads are copied into a private Telegram storage channel. Admins and assigned staff see a file list and must choose a file to copy it into their private chat. After reviewing a project, admins can quote it, assign staff, or take it themselves; both admins and assigned staff can update progress.
+- Academic project uploads are copied into a private Telegram storage channel. Admins and assigned staff choose files to copy into their private chat. Admins register staff from the dashboard and can offer one project to several staff; the first to accept gets it. Research proposals cost 2,000 ETB and research papers cost 3,000 ETB, charged from system coins at the configured ETB-per-coin rate when submitted. Both admins and assigned staff can update progress.
 
 ## Supabase setup
 
-1. Create the Supabase project and apply migrations in order. Migration 010 enables the durable Telegram webhook queue. Migration 011 adds the Supabase Cron trigger for the Vercel worker. Migration 012 adds project-type-specific submission requirements. If migrations 001–011 are already applied, apply only [`migrations/012_type_specific_project_intake.sql`](migrations/012_type_specific_project_intake.sql).
+1. Create the Supabase project and apply migrations in order. Migration 010 enables the durable Telegram webhook queue. Migration 011 adds the Supabase Cron trigger for the Vercel worker. Migration 012 adds project-type-specific submission requirements. Migration 013 adds project staff offers and fixed-price coin payments. If migrations 001–012 are already applied, apply only [`migrations/013_staff_offers_and_fixed_coin_projects.sql`](migrations/013_staff_offers_and_fixed_coin_projects.sql).
 2. In Supabase Dashboard → Vault, add two secrets:
 
    - `vercel_app_url` = the production base URL, for example `https://professor-marketer-bot.vercel.app` (no path)
@@ -37,6 +37,7 @@ TELEGRAM_BOT_TOKEN=...
 TELEGRAM_ADMIN_IDS=123456789
 TELEGRAM_CHANNEL_ID=@your_channel
 TELEGRAM_PROJECT_STORAGE_CHANNEL_ID=-1001234567890
+SYSTEM_COIN_TOPUP_ETB_PER_COIN=1
 SUPABASE_URL=https://your-project-ref.supabase.co
 SUPABASE_SERVICE_ROLE_KEY=...
 GEMINI_API_KEY=...
@@ -49,6 +50,8 @@ DEMO_MODE=false
 ENABLE_LOCAL_ADMIN_SERVER=false
 DEFAULT_TIMEZONE=Africa/Addis_Ababa
 ```
+
+Set `SYSTEM_COIN_TOPUP_ETB_PER_COIN` to the real wallet conversion rate; `1` means 1 ETB per system coin. Fixed project charges use this same rate.
 
 Use the exact Supabase project's URL and its service-role key. Keep service-role, Telegram, AI, webhook, and cron secrets in Vercel/Supabase secret storage only. Add the bot as an administrator of the private project storage channel so it can store uploads and retrieve them on request. Set optional membership variables as needed. The included `vercel.json` places the Python function in `lhr1` and allows up to 60 seconds for each request.
 

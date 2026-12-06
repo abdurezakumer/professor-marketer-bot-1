@@ -433,6 +433,10 @@ class ReferralService:
         await self._notify_payment_reward(row.get("commission") or {})
         return row["project"]
 
+    async def notify_project_payment_reward(self, commission_result: dict[str, Any] | None) -> None:
+        """Notify a referrer after a project payment has been committed by SQL."""
+        await self._notify_payment_reward(commission_result or {})
+
     async def _notify_payment_reward(self, result: dict[str, Any]) -> None:
         outcome = result.get("outcome")
         referrer_id = result.get("referrer_telegram_user_id")

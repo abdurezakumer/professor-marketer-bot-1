@@ -187,9 +187,8 @@ class Settings(BaseSettings):
 
     @property
     def system_coin_topup_rate(self) -> Decimal | None:
-        raw = self.system_coin_topup_etb_per_coin.strip()
-        if not raw:
-            return None
+        # Coins and ETB are 1:1 unless an operator explicitly configures another rate.
+        raw = self.system_coin_topup_etb_per_coin.strip() or "1"
         try:
             rate = Decimal(raw)
         except InvalidOperation as exc:
