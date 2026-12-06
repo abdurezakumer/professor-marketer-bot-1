@@ -108,6 +108,11 @@ class AcademicProjectRepository:
             self.db.client.table("academic_project_files").insert(row).select("*")
         ))
 
+    async def get_file(self, file_id: str) -> dict[str, Any] | None:
+        return result_one(await self.db.execute(
+            self.db.client.table("academic_project_files").select("*").eq("id", file_id).limit(1)
+        ))
+
     async def mark_file_delivered(self, file_id: str, delivered_at: datetime) -> bool:
         row = result_one(await self.db.execute(
             self.db.client.table("academic_project_files").update({

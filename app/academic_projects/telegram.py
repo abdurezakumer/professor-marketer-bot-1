@@ -463,7 +463,10 @@ def _status_keyboard(project: dict[str, Any], role: str, demo_mode: bool = False
         if status == "AWAITING_PAYMENT" and not demo_mode:
             rows.append([_button("✅ Mark Payment Received", f"project:admin:paid:{project_id}")])
         if status in {"PAID", "ASSIGNED", "IN_PROGRESS", "REVISION_REQUESTED"}:
-            rows.append([_button("👤 Assign Staff", f"project:admin:assign:{project_id}")])
+            rows.append([
+                _button("👤 Assign Staff", f"project:admin:assign:{project_id}"),
+                _button("🙋 Take Project Myself", f"project:admin:selfassign:{project_id}"),
+            ])
         if status in {"ASSIGNED", "IN_PROGRESS"}:
             rows.append([_button("📊 Update Progress", f"project:progress:{project_id}")])
         if status == "QUALITY_CONTROL":
@@ -591,10 +594,9 @@ async def _send_file_to_chat(
         return False
 
 
-async def _deliver_submission_to_admins(
+async def _deliver_submission_brief_to_admins(
     context: ContextTypes.DEFAULT_TYPE,
     project: dict[str, Any],
-    files: list[dict[str, Any]],
 ) -> None:
     config = _services(context)["config"]
     project_code = str(project.get("project_code") or "Project")
@@ -613,22 +615,46 @@ async def _deliver_submission_to_admins(
                 except TelegramError as exc:
                     logger.warning("Project brief could not be sent directly to an administrator", extra={"error_type": type(exc).__name__})
                     break
-        for file_row in files:
-            await _send_file_to_chat(context, admin_id, file_row, project_code=project_code, project=project)
 
 
-async def _send_files(update: Update, context: ContextTypes.DEFAULT_TYPE, project: dict[str, Any], *, category: str | None = None) -> None:
+async def _send_files(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    project: dict[str, Any],
+    *,
+    category: str | None = None,
+    page: int = 0,
+) -> None:
     rows = await _repo(context).files(str(project["id"]), category)
-    if not rows:
-        await _show(update, context, "No files have been uploaded for this project yet.", _status_keyboard(project, "ADMIN" if update.effective_user and update.effective_user.id in _services(context)["config"].admin_ids else "STAFF", _services(context)["config"].demo_mode))
-        return
     actor = update.effective_user
-    chat_id = update.effective_chat.id if update.effective_chat else (actor.id if actor else 0)
-    if not chat_id:
-        return
-    await _show(update, context, f"Sending {len(rows)} project file(s) to this private chat…", _status_keyboard(project, "ADMIN" if actor and actor.id in _services(context)["config"].admin_ids else "STAFF", _services(context)["config"].demo_mode))
-    for row in rows:
-        await _send_file_to_chat(context, chat_id, row, project_code=str(project.get("project_code") or ""), project=project)
+    is_admin = bool(actor and actor.id in _services(context)["config"].admin_ids)
+    project_id = str(project["id"])
+    page_size = 20
+    page_count = max(1, (len(rows) + page_size - 1) // page_size)
+    page = max(0, min(page, page_count - 1))
+    visible_rows = rows[page * page_size:(page + 1) * page_size]
+    buttons: list[list[InlineKeyboardButton]] = []
+    if visible_rows:
+        for row in visible_rows:
+            category_label = _file_category_label(project, str(row.get("category") or ""))
+            file_name = str(row.get("file_name") or "Project file")
+            label = f"📄 {category_label} · {file_name}"
+            buttons.append([_button(label[:60], f"project:fileview:{row['id']}")])
+        lines = [f"<b>Project files · {escape(str(project.get('project_code') or ''))}</b>", f"Choose a file to copy it into this chat. ({page + 1}/{page_count})"]
+        for row in visible_rows:
+            lines.append(f"• {escape(str(row.get('file_name') or 'Project file')[:100])} · {escape(_file_category_label(project, str(row.get('category') or '')))}")
+    else:
+        lines = ["No files have been uploaded for this project yet."]
+    if page > 0 or page + 1 < page_count:
+        prefix = "project:admin:files" if is_admin else "project:staff:files"
+        navigation: list[InlineKeyboardButton] = []
+        if page > 0:
+            navigation.append(_button("‹ Previous", f"{prefix}:{project_id}:{page - 1}"))
+        if page + 1 < page_count:
+            navigation.append(_button("Next ›", f"{prefix}:{project_id}:{page + 1}"))
+        buttons.append(navigation)
+    buttons.append([_button("Back to Project", f"project:{'admin' if is_admin else 'staff'}:open:{project_id}")])
+    await _show(update, context, "\n".join(lines), InlineKeyboardMarkup(buttons))
 
 
 async def _admin_queue(update: Update, context: ContextTypes.DEFAULT_TYPE, status: str | None = None) -> None:
@@ -860,6 +886,40 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             context.user_data["academic_project_pending"] = {"kind": "assign_staff", "project_id": project_id}
             await _show(update, context, "Send the staff member's Telegram numeric user ID. Staff access is limited to this assigned project.", InlineKeyboardMarkup([[_button("Cancel", f"project:admin:open:{project_id}")]]))
             return
+        if data.startswith("project:admin:selfassign:"):
+            if not admin:
+                return
+            project_id = _parse_project_id(parts[3])
+            current = await _repo(context).get_for_admin(project_id)
+            if not current or current.get("status") not in {"PAID", "ASSIGNED", "IN_PROGRESS", "REVISION_REQUESTED"}:
+                return
+            patch: dict[str, Any] = {
+                "status": "IN_PROGRESS",
+                "assigned_staff_telegram_user_id": user.id,
+            }
+            if current.get("status") == "REVISION_REQUESTED":
+                patch["progress_percent"] = 90
+            previous_staff = current.get("assigned_staff_telegram_user_id")
+            project = await _repo(context).update_admin(
+                project_id,
+                patch,
+                user.id,
+                "ADMIN_SELF_ASSIGNED",
+                {"previous_assignee_telegram_user_id": previous_staff},
+            )
+            if project:
+                if previous_staff and str(previous_staff) != str(user.id):
+                    try:
+                        await context.bot.send_message(
+                            chat_id=int(previous_staff),
+                            text=f"You are no longer assigned to project <code>{escape(project['project_code'])}</code>.",
+                            parse_mode="HTML",
+                        )
+                    except (TelegramError, TypeError, ValueError):
+                        logger.info("Previous project assignee could not be notified about reassignment")
+                await _notify_customer(context, project, f"An administrator is handling project <b>{escape(project['project_code'])}</b> directly. You will receive progress updates here.")
+                await _admin_project_detail(update, context, project)
+            return
         if data.startswith("project:admin:qc:"):
             if not admin:
                 return
@@ -964,12 +1024,49 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             if project:
                 await _admin_project_detail(update, context, project)
             return
+        if data.startswith("project:fileview:"):
+            file_id = str(UUID(parts[2]))
+            file_row = await _repo(context).get_file(file_id)
+            if not file_row:
+                await query.answer("That file is no longer available.", show_alert=True)
+                return
+            project_id = _parse_project_id(str(file_row.get("project_id") or ""))
+            project, role = await _open_project_for_actor(project_id, update, context)
+            if role not in {"ADMIN", "STAFF"} or not project:
+                await query.answer("You do not have access to this project file.", show_alert=True)
+                return
+            copied = False
+            try:
+                storage_channel_id = file_row.get("storage_channel_id")
+                storage_message_id = file_row.get("storage_message_id")
+                if storage_channel_id and storage_message_id:
+                    await context.bot.copy_message(
+                        chat_id=update.effective_chat.id,
+                        from_chat_id=int(storage_channel_id),
+                        message_id=int(storage_message_id),
+                    )
+                    copied = True
+                else:
+                    # Older records may predate channel-backed project storage.
+                    copied = await _send_file_to_chat(
+                        context, update.effective_chat.id, file_row,
+                        project_code=str(project.get("project_code") or ""), project=project,
+                    )
+            except (TelegramError, TypeError, ValueError) as exc:
+                logger.warning("Academic project file could not be copied on request", extra={"error_type": type(exc).__name__})
+            if not copied:
+                await query.answer("Telegram could not retrieve this file. Ask the customer to upload it again.", show_alert=True)
+                return
+            await _repo(context).record_event(project_id, user.id, "FILE_OPENED_BY_STAFF" if role == "STAFF" else "FILE_OPENED_BY_ADMIN", {"file_id": file_id})
+            await query.answer("File copied into this chat.")
+            return
         if data.startswith("project:admin:files:"):
             if not admin:
                 return
             project = await _repo(context).get_for_admin(_parse_project_id(parts[3]))
             if project:
-                await _send_files(update, context, project)
+                page = int(parts[4]) if len(parts) > 4 else 0
+                await _send_files(update, context, project, page=page)
             return
         if data.startswith("project:admin:events:"):
             if not admin:
@@ -1000,7 +1097,8 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         if data.startswith("project:staff:files:"):
             project = await _repo(context).get_for_staff(_parse_project_id(parts[3]), user.id)
             if project:
-                await _send_files(update, context, project, category=None)
+                page = int(parts[4]) if len(parts) > 4 else 0
+                await _send_files(update, context, project, category=None, page=page)
             return
 
         if data.startswith("project:field:"):
@@ -1088,14 +1186,14 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 f"Customer Telegram ID: <code>{user.id}</code>",
                 f"Customer: {escape(customer_name[:120])} · {escape(username)}",
                 *_intake_summary_lines(project, files),
-                f"Attachments: {len(files)} · instructions and files follow below",
+                f"Attachments: {len(files)} · files are stored privately in the project channel",
                 "Status: Submitted",
             ]
             await _notify_admins(context,
                 "\n".join(notice_lines),
                 InlineKeyboardMarkup([[_button("📋 Open Project", f"project:admin:open:{project_id}"), _button("📁 View Files", f"project:admin:files:{project_id}")]]),
             )
-            await _deliver_submission_to_admins(context, project, files)
+            await _deliver_submission_brief_to_admins(context, project)
             await _show_project_dashboard(update, context, project)
             return
         if data.startswith("project:cancel:"):
@@ -1358,26 +1456,30 @@ async def project_file_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await reply_localized(message, "This project upload is no longer authorized. Reopen the project to continue.", user.id)
         return
     storage_channel = _services(context)["config"].project_storage_channel_id.strip()
+    if not storage_channel:
+        await reply_localized(message, "Project file storage is not configured yet. Please contact support before retrying.", user.id)
+        return
     storage_channel_id: int | None = None
     storage_message_id: int | None = None
-    if storage_channel:
-        try:
-            storage_chat: int | str = int(storage_channel) if storage_channel.lstrip("-").isdigit() else storage_channel
-            caption = (
-                f"PROJECT: {project['project_code']}\nCATEGORY: {category}\nFILE: {file_name[:180]}\n"
-                f"UPLOADED_BY: {role}\nTELEGRAM_USER_ID: {user.id}\nDATE: {datetime.now(timezone.utc).date().isoformat()}"
-            )
-            copied = await context.bot.copy_message(
-                chat_id=storage_chat, from_chat_id=message.chat_id, message_id=message.message_id, caption=caption,
-            )
-            try:
-                storage_channel_id = int(storage_chat)
-            except (TypeError, ValueError):
-                channel_chat = await context.bot.get_chat(storage_chat)
-                storage_channel_id = channel_chat.id
-            storage_message_id = int(copied.message_id)
-        except TelegramError as exc:
-            logger.warning("Project file could not be copied to the configured storage channel", extra={"error_type": type(exc).__name__})
+    try:
+        storage_chat: int | str = int(storage_channel) if storage_channel.lstrip("-").isdigit() else storage_channel
+        channel_chat = await context.bot.get_chat(storage_chat)
+        if str(channel_chat.type) != "channel":
+            await reply_localized(message, "The configured project file destination is not a Telegram channel. Please contact support.", user.id)
+            return
+        caption = (
+            f"PROJECT: {project['project_code']}\nCATEGORY: {category}\nFILE: {file_name[:180]}\n"
+            f"UPLOADED_BY: {role}\nTELEGRAM_USER_ID: {user.id}\nDATE: {datetime.now(timezone.utc).date().isoformat()}"
+        )
+        copied = await context.bot.copy_message(
+            chat_id=channel_chat.id, from_chat_id=message.chat_id, message_id=message.message_id, caption=caption,
+        )
+        storage_channel_id = int(channel_chat.id)
+        storage_message_id = int(copied.message_id)
+    except TelegramError as exc:
+        logger.warning("Project file could not be copied to the configured storage channel", extra={"error_type": type(exc).__name__})
+        await reply_localized(message, "Telegram could not store this file in the project channel. Check the file and try again shortly.", user.id)
+        return
     row = {
         "project_id": project_id,
         "category": category,
@@ -1406,8 +1508,6 @@ async def project_file_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
     context.user_data.pop("academic_project_pending", None)
     if role == "CUSTOMER" and project.get("status") not in {"DRAFT", "CANCELLED"}:
         await _notify_admins(context, f"📎 New customer file for <code>{escape(project['project_code'])}</code>: {escape(file_name[:160])} ({escape(_file_category_label(project, category))}).", InlineKeyboardMarkup([[_button("Open Project", f"project:admin:open:{project_id}"), _button("View Files", f"project:admin:files:{project_id}")]]))
-        for admin_id in _services(context)["config"].admin_ids:
-            await _send_file_to_chat(context, admin_id, saved, project_code=str(project.get("project_code") or ""), project=project)
     elif role == "STAFF":
         await _notify_admins(context, f"📎 Staff uploaded a working file for <code>{escape(project['project_code'])}</code>: {escape(file_name[:160])}.", InlineKeyboardMarkup([[_button("Open Project", f"project:admin:open:{project_id}")]]))
     if role == "ADMIN":

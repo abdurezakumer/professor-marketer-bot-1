@@ -14,7 +14,7 @@ A Telegram bot and admin Mini App backed by Supabase and deployed on Vercel. Tel
 - Customer dashboard with Wallet, Start Writing, My Files, Referrals, language settings, and help. Academic project drafts and files persist in Supabase.
 - CRM follow-ups, queued Telegram updates, pending membership checks, and channel publishing are processed by the one-shot worker invoked on a Supabase Cron schedule.
 - Referral and coin-payment workflows use provider receipt checks, manual admin review, and separate ledgers. Configure payment receiver and referral encryption settings before enabling live use.
-- On project submission, admins receive the project brief in Telegram with uploaded instruction/support files sent directly to their bot chat. The admin buttons still open the full project record and file list.
+- Academic project uploads are copied into a private Telegram storage channel. Admins and assigned staff see a file list and must choose a file to copy it into their private chat. After reviewing a project, admins can quote it, assign staff, or take it themselves; both admins and assigned staff can update progress.
 
 ## Supabase setup
 
@@ -36,6 +36,7 @@ Connect the repository to the Vercel project or deploy it with the Vercel CLI. S
 TELEGRAM_BOT_TOKEN=...
 TELEGRAM_ADMIN_IDS=123456789
 TELEGRAM_CHANNEL_ID=@your_channel
+TELEGRAM_PROJECT_STORAGE_CHANNEL_ID=-1001234567890
 SUPABASE_URL=https://your-project-ref.supabase.co
 SUPABASE_SERVICE_ROLE_KEY=...
 GEMINI_API_KEY=...
@@ -49,7 +50,7 @@ ENABLE_LOCAL_ADMIN_SERVER=false
 DEFAULT_TIMEZONE=Africa/Addis_Ababa
 ```
 
-Use the exact Supabase project's URL and its service-role key. Keep service-role, Telegram, AI, webhook, and cron secrets in Vercel/Supabase secret storage only. Set optional channel membership and storage variables as needed. The included `vercel.json` places the Python function in `lhr1` and allows up to 60 seconds for each request.
+Use the exact Supabase project's URL and its service-role key. Keep service-role, Telegram, AI, webhook, and cron secrets in Vercel/Supabase secret storage only. Add the bot as an administrator of the private project storage channel so it can store uploads and retrieve them on request. Set optional membership variables as needed. The included `vercel.json` places the Python function in `lhr1` and allows up to 60 seconds for each request.
 
 Generate the payout encryption key locally with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`, then store it in Vercel and local `.env`. Keep this key stable: rotating it without re-encrypting saved payout details makes existing details unreadable.
 
