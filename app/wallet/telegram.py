@@ -76,6 +76,13 @@ def _extract_transaction_id(provider: str, content: str) -> str | None:
     text = " ".join((content or "").split())
     if not text:
         return None
+    if provider.lower() == "cbe":
+        direct_link = re.search(
+            r"https?://(?:mbreceipt|mbreciept)\.cbe\.com\.et/v2-([A-Za-z0-9_-]{6,100})",
+            text, flags=re.IGNORECASE,
+        )
+        if direct_link:
+            return direct_link.group(1)
     # Prefer receipt labels in SMS/OCR. A raw reference is also accepted.
     label = re.search(
         r"(?:transaction|trans(?:action)?\s*id|reference|ref(?:erence)?|txn|tid|receipt|order)"
@@ -131,7 +138,7 @@ async def show_user_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         logger.warning("System coin wallet is unavailable", extra={"error_type": type(exc).__name__})
         await _show(
             update,
-            "<b>💼 Wallet</b>\nThe system coin wallet is not available yet. The administrator may need to apply migrations 005 and 006.",
+            "<b>💼 Wallet</b>\nThe system coin wallet is not available yet. The administrator may need to apply migrations 005, 006, and 016.",
             InlineKeyboardMarkup([[_button("Main Dashboard", "user:main")]]),
         )
         return
@@ -192,7 +199,7 @@ async def wallet_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         context.user_data["wallet_pending"] = {"kind": "topup_package"}
         await _show(
             update,
-            "<b>Top up your system coins</b>\nChoose a package. After payment, send the SMS text, transaction ID, or receipt screenshot. The bot checks the provider's receipt page directly. If the site cannot be reached or the receipt cannot be matched, it goes to admin review.",
+            "<b>Top up your system coins</b>\nChoose a package. After payment, send the SMS text or .txt file, transaction ID, or receipt screenshot. The bot checks the provider's receipt page. Receipts over 72 hours old expire; unmatched receipts go to admin review.",
             _topup_package_keyboard(),
         )
     elif data == "wallet:other":
@@ -286,23 +293,30 @@ async def wallet_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         receipt_file_id = action.get("receipt_file_id")
         receipt_text = value
         if message.photo or message.document:
-            file_id, file_size, _mime_type = _image_attachment(message)
-            if not file_id:
-                await reply_localized(message, "Please send a photo or an image file, or paste the SMS/transaction ID.", user.id)
+            file_id, file_size, _mime_type, attachment_kind = _receipt_attachment(message)
+            if not file_id or not attachment_kind:
+                await reply_localized(message, "Send a receipt screenshot, a plain .txt SMS file, or paste the SMS/transaction ID.", user.id)
                 return True
-            if file_size and file_size > 10 * 1024 * 1024:
-                await reply_localized(message, "The screenshot is over 10 MB. Send a smaller image or paste the transaction ID.", user.id)
+            max_size = 10 * 1024 * 1024 if attachment_kind == "image" else 100 * 1024
+            if file_size and file_size > max_size:
+                limit = "10 MB" if attachment_kind == "image" else "100 KB"
+                await reply_localized(message, f"The receipt file is over {limit}. Send a smaller file or paste the transaction ID.", user.id)
                 return True
-            receipt_file_id = file_id
             action["receipt_fingerprint"] = None
             try:
                 telegram_file = await context.bot.get_file(file_id)
                 image_bytes = bytes(await telegram_file.download_as_bytearray())
-                if len(image_bytes) > 10 * 1024 * 1024:
-                    await reply_localized(message, "The screenshot is over 10 MB. Send a smaller image or paste the transaction ID.", user.id)
+                if len(image_bytes) > max_size:
+                    limit = "10 MB" if attachment_kind == "image" else "100 KB"
+                    await reply_localized(message, f"The receipt file is over {limit}. Send a smaller file or paste the transaction ID.", user.id)
                     return True
                 action["receipt_fingerprint"] = hashlib.sha256(image_bytes).hexdigest()
-                receipt_text = await asyncio.to_thread(_receipt_ocr, image_bytes)
+                if attachment_kind == "image":
+                    receipt_file_id = file_id
+                    receipt_text = await asyncio.to_thread(_receipt_ocr, image_bytes)
+                else:
+                    receipt_file_id = None
+                    receipt_text = image_bytes.decode("utf-8-sig", errors="replace")[:4000]
             except Exception as exc:
                 logger.info("Receipt screenshot OCR is unavailable", extra={"error_type": type(exc).__name__})
                 receipt_text = ""
@@ -382,6 +396,8 @@ async def wallet_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 user_message += f"\nBank transaction time: {verification.transaction_at.isoformat()}."
             if verification and verification.receiver_name:
                 user_message += f"\nPaid to: {verification.receiver_name}."
+        elif status == "EXPIRED":
+            user_message = "This payment receipt has expired. Only payments made within the last 72 hours qualify; no coins were added."
         else:
             reason = verification.message if verification else "The provider check is temporarily unavailable."
             user_message = f"Receipt saved for admin review. No coins were added yet.\nReason: {reason}"
@@ -396,7 +412,7 @@ async def wallet_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         config = _services(context)["config"]
         username = f"@{user.username}" if user.username else "not set"
         provider_name = "CBE" if provider == "cbe" else "Telebirr"
-        result_label = "AUTO-CREDITED" if status == "APPROVED" else "ADMIN REVIEW NEEDED"
+        result_label = {"APPROVED": "AUTO-CREDITED", "EXPIRED": "EXPIRED · NOT CREDITED"}.get(status, "ADMIN REVIEW NEEDED")
         notice = (
             f"System coin top-up · {result_label}\nRequest: {request_id}\nCustomer: {user.full_name} ({username})\n"
             f"Telegram user ID: {user.id}\nRequested: {amount:.2f} coins\nProvider: {provider_name}\n"
@@ -405,7 +421,7 @@ async def wallet_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         )
         if bank_summary:
             notice += "\n" + bank_summary
-        keyboard = InlineKeyboardMarkup([[_button("Review Top-Up", f"walletadmin:review:{request_id}")]]) if status != "APPROVED" else None
+        keyboard = InlineKeyboardMarkup([[_button("Review Top-Up", f"walletadmin:review:{request_id}")]]) if status == "PENDING" else None
         for admin_id in config.admin_ids:
             try:
                 if receipt_file_id:
@@ -421,14 +437,20 @@ async def wallet_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     return False
 
 
-def _image_attachment(message: Any) -> tuple[str | None, int | None, str | None]:
+def _receipt_attachment(message: Any) -> tuple[str | None, int | None, str | None, str | None]:
     if getattr(message, "photo", None):
         photo = message.photo[-1]
-        return photo.file_id, photo.file_size, "image/jpeg"
+        return photo.file_id, photo.file_size, "image/jpeg", "image"
     document = getattr(message, "document", None)
-    if document and str(getattr(document, "mime_type", "")).startswith("image/"):
-        return document.file_id, document.file_size, document.mime_type
-    return None, None, None
+    if not document:
+        return None, None, None, None
+    mime_type = str(getattr(document, "mime_type", "") or "").lower()
+    file_name = str(getattr(document, "file_name", "") or "").lower()
+    if mime_type.startswith("image/"):
+        return document.file_id, document.file_size, mime_type, "image"
+    if mime_type == "text/plain" or file_name.endswith(".txt"):
+        return document.file_id, document.file_size, mime_type or "text/plain", "text"
+    return None, document.file_size, mime_type, None
 
 
 async def wallet_admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -470,6 +492,7 @@ async def wallet_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
             transaction_id = str(request.get("payment_transaction_id") or "Not provided")
             verification = str(request.get("payment_verification_status") or "NOT_CHECKED").replace("_", " ").title()
             etb_amount = request.get("payment_amount_etb")
+            expected_etb_amount = request.get("payment_expected_amount_etb")
             payer_name = request.get("payment_payer_name")
             receiver_name = request.get("payment_receiver_name")
             receiver_account = request.get("payment_receiver_account")
@@ -479,6 +502,7 @@ async def wallet_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
                 f"Amount: <b>{amount:.2f} coins</b>\nStatus: {escape(status)}\nProvider: {escape(provider)}\n"
                 f"Transaction ID: <code>{escape(transaction_id)}</code>\nVerification: {escape(verification)}\n"
                 f"Bank amount: {escape(str(etb_amount or 'Not verified'))} {escape(str(request.get('payment_currency') or ''))}\n"
+                f"Package minimum: {escape(str(expected_etb_amount or 'Not recorded'))} ETB\n"
                 f"Bank time: {_display_datetime(request.get('payment_transaction_at'))}\n"
                 f"Payer: {escape(str(payer_name or 'Not returned by provider')[:150])}\n"
                 f"Receiver: {escape(str(receiver_name or 'Not returned by provider')[:150])}\n"
@@ -515,6 +539,9 @@ async def wallet_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
             if status == "APPROVED":
                 message = f"Your {amount:.2f} system coins were added. New balance: {Decimal(str(result['balance'])):.2f} coins."
                 admin_message = f"Top-up approved. {amount:.2f} coins credited to user {user_id}."
+            elif status == "EXPIRED":
+                message = "This payment receipt is outside the 72-hour payment window. No coins were added."
+                admin_message = f"Top-up expired for user {user_id}; no coins were added."
             else:
                 message = f"Your {amount:.2f}-coin top-up request was rejected. Contact support if you need help."
                 admin_message = f"Top-up rejected for user {user_id}."
@@ -527,7 +554,7 @@ async def wallet_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
         await _show(update, escape(str(exc)), InlineKeyboardMarkup([[_button("Pending Top-Ups", "walletadmin:home")]]))
     except Exception as exc:
         logger.exception("Wallet administrator action failed", extra={"callback_prefix": data.split(":", 2)[:2]})
-        await _show(update, "The wallet action could not be completed. Confirm migrations 005 and 006 are applied, then try again.", InlineKeyboardMarkup([[_button("Pending Top-Ups", "walletadmin:home")]]))
+        await _show(update, "The wallet action could not be completed. Confirm migrations 005, 006, and 016 are applied, then try again.", InlineKeyboardMarkup([[_button("Pending Top-Ups", "walletadmin:home")]]))
 
 
 def register_wallet_handlers(application: Application) -> None:

@@ -3,12 +3,12 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
 from io import BytesIO
 from typing import Any
-from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -19,6 +19,8 @@ logger = logging.getLogger(__name__)
 
 TELEBIRR_RECEIPT_ROOT = "https://transactioninfo.ethiotelecom.et/receipt/"
 CBE_RECEIPT_HOSTS = {"mbreceipt.cbe.com.et", "mbreciept.cbe.com.et"}
+CBE_RECEIPT_REDIRECT_HOSTS = CBE_RECEIPT_HOSTS | {"cbepay1.cbe.com.et"}
+TELEBIRR_RECEIPT_HOSTS = {"transactioninfo.ethiotelecom.et"}
 
 
 @dataclass(frozen=True)
@@ -80,24 +82,45 @@ class DirectReceiptVerifier:
             return ReceiptVerification("MANUAL_REVIEW", reason, provider=provider)
 
         site_reachable = False
+        direct_cbe_link = self._direct_cbe_link(submitted_text) if provider == "cbe" else None
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/129.0 Safari/537.36",
             "Accept": "text/html,application/pdf,*/*;q=0.8",
         }
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(7.0, connect=4.0), follow_redirects=True, headers=headers) as client:
-                for url in urls:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(7.0, connect=4.0), follow_redirects=False, headers=headers) as client:
+                for candidate_url in urls:
+                    url = candidate_url
+                    allowed_hosts = CBE_RECEIPT_REDIRECT_HOSTS if provider == "cbe" else TELEBIRR_RECEIPT_HOSTS
+                    response: httpx.Response | None = None
                     try:
-                        response = await client.get(url)
+                        for _ in range(4):
+                            response = await client.get(url)
+                            if response.status_code not in {301, 302, 303, 307, 308}:
+                                break
+                            location = response.headers.get("location")
+                            if not location:
+                                break
+                            redirected = urlsplit(urljoin(str(response.url), location))
+                            if (redirected.scheme != "https"
+                                    or (redirected.hostname or "").lower() not in allowed_hosts
+                                    or redirected.netloc.lower() not in allowed_hosts):
+                                response = None
+                                break
+                            url = urljoin(str(response.url), location)
                     except httpx.HTTPError as exc:
                         logger.info("Provider receipt site could not be reached", extra={"provider": provider, "error_type": type(exc).__name__})
                         continue
-                    if response.status_code != 200:
+                    if response is None or response.status_code != 200:
+                        continue
+                    final_host = (response.url.host or "").lower()
+                    if final_host not in allowed_hosts:
                         continue
                     site_reachable = True
                     text = self._response_text(response)
                     receipt = self._parse_receipt(text)
-                    if not self._reference_matches(transaction_id, text):
+                    is_direct_receipt = bool(direct_cbe_link and candidate_url == direct_cbe_link)
+                    if not is_direct_receipt and not self._reference_matches(transaction_id, text):
                         continue
                     if not self._has_receipt_data(receipt):
                         continue
@@ -136,12 +159,34 @@ class DirectReceiptVerifier:
         except Exception as exc:
             logger.warning("Direct provider receipt check failed", extra={"provider": provider, "error_type": type(exc).__name__})
 
+        claims = self._parse_receipt(submitted_text)
+        submitted_time = claims.get("transaction_at")
+        if submitted_time and not self._within_72_hours(submitted_time):
+            return ReceiptVerification(
+                "EXPIRED", "This receipt is outside the 72-hour payment window.",
+                provider=provider, amount_etb=claims.get("amount"), currency=claims.get("currency"),
+                transaction_at=submitted_time, payer_name=claims.get("payer_name"),
+                receiver_name=claims.get("receiver_name"), receiver_account=claims.get("receiver_account"),
+                verification_method="submitted",
+            )
         if site_reachable:
             return ReceiptVerification(
                 "MANUAL_REVIEW",
                 "The provider page opened, but its receipt details could not be fully matched.",
                 provider=provider,
-                verification_method="official",
+                amount_etb=claims.get("amount"), currency=claims.get("currency"),
+                transaction_at=submitted_time, payer_name=claims.get("payer_name"),
+                receiver_name=claims.get("receiver_name"), receiver_account=claims.get("receiver_account"),
+                verification_method="submitted" if self._has_receipt_data(claims) else None,
+            )
+        if self._has_receipt_data(claims):
+            return ReceiptVerification(
+                "MANUAL_REVIEW",
+                "The provider receipt website could not be reached. Submitted receipt details were saved for admin review.",
+                provider=provider, amount_etb=claims.get("amount"), currency=claims.get("currency"),
+                transaction_at=submitted_time, payer_name=claims.get("payer_name"),
+                receiver_name=claims.get("receiver_name"), receiver_account=claims.get("receiver_account"),
+                verification_method="submitted",
             )
         return ReceiptVerification(
             "MANUAL_REVIEW",
@@ -157,9 +202,12 @@ class DirectReceiptVerifier:
             return [TELEBIRR_RECEIPT_ROOT + quote(reference, safe="")]
 
         urls: list[str] = []
-        source_url = re.search(r"https://[^\s<>]+", submitted_text, flags=re.IGNORECASE)
+        direct_link = self._direct_cbe_link(submitted_text)
+        if direct_link:
+            urls.append(direct_link)
+        source_url = re.search(r"https?://[^\s<>]+", submitted_text, flags=re.IGNORECASE)
         if source_url:
-            parsed = urlsplit(source_url.group(0).rstrip(").,;"))
+            parsed = urlsplit(source_url.group(0).rstrip(").,;]>}"))
             host = (parsed.hostname or "").lower()
             query = parse_qs(parsed.query)
             if host == "cbepay1.cbe.com.et" and parsed.path.startswith("/aureceipt"):
@@ -180,6 +228,23 @@ class DirectReceiptVerifier:
             urls.append(f"https://mbreceipt.cbe.com.et/v2/{quote(reference, safe='')}")
             urls.append(f"https://mbreciept.cbe.com.et/{quote(reference, safe='')}")
         return list(dict.fromkeys(urls))
+
+    @staticmethod
+    def _direct_cbe_link(text: str) -> str | None:
+        match = re.search(
+            r"https://(?:mbreceipt|mbreciept)\.cbe\.com\.et/(?:v2-)[A-Za-z0-9_-]{6,100}",
+            text, flags=re.IGNORECASE,
+        )
+        if not match:
+            return None
+        return match.group(0).rstrip(".,;)]}>")
+
+    @staticmethod
+    def _within_72_hours(value: datetime) -> bool:
+        now = datetime.now(timezone.utc)
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return now - timedelta(hours=72) <= value.astimezone(timezone.utc) <= now
 
     @staticmethod
     def _safe_parameter(value: Any) -> str | None:
@@ -230,6 +295,8 @@ class DirectReceiptVerifier:
         receiver_raw = self._labeled_value(lines, (
             "Credited Party Name", "Receiver Name", "Beneficiary Name", "To",
         ))
+        if not receiver_raw:
+            receiver_raw = self._labeled_value(lines, ("Credit Account",))
         receiver_account_raw = self._labeled_value(lines, (
             "Credited Party Account No", "Credited Party Account Number", "Receiver Account", "Credit Account Number", "Credit Account",
         ))
@@ -338,9 +405,10 @@ class DirectReceiptVerifier:
 
     def _date(self, text: str) -> datetime | None:
         patterns = (
-            r"\b20\d{2}-\d{1,2}-\d{1,2}[ T]\d{1,2}:\d{2}(?::\d{2})?(?:\s*[+-]\d{2}:?\d{2})?\b",
-            r"\b\d{1,2}/\d{1,2}/20\d{2}\s+\d{1,2}:\d{2}(?::\d{2})?\b",
-            r"\b\d{1,2}-\d{1,2}-20\d{2}\s+\d{1,2}:\d{2}(?::\d{2})?\b",
+            r"\b20\d{2}-\d{1,2}-\d{1,2}[ T]\d{1,2}:\d{2}(?::\d{2})?(?:\s*[+-]\d{2}:?\d{2})?(?:\s*[AP]M)?\b",
+            r"\b20\d{2}/\d{1,2}/\d{1,2}[ T]\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?\b",
+            r"\b\d{1,2}/\d{1,2}/20\d{2}\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?\b",
+            r"\b\d{1,2}-\d{1,2}-20\d{2}\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?\b",
         )
         value = next((match.group(0) for pattern in patterns if (match := re.search(pattern, text))), None)
         if not value:
@@ -354,7 +422,12 @@ class DirectReceiptVerifier:
             except ValueError:
                 continue
         if parsed is None:
-            for date_format in ("%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d-%m-%Y %H:%M:%S", "%d-%m-%Y %H:%M"):
+            for date_format in (
+                "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d %I:%M:%S %p", "%Y-%m-%d %I:%M %p",
+                "%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M", "%Y/%m/%d %I:%M:%S %p", "%Y/%m/%d %I:%M %p",
+                "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y %I:%M:%S %p", "%d/%m/%Y %I:%M %p",
+                "%d-%m-%Y %H:%M:%S", "%d-%m-%Y %H:%M", "%d-%m-%Y %I:%M:%S %p", "%d-%m-%Y %I:%M %p",
+            ):
                 try:
                     parsed = datetime.strptime(value, date_format)
                     break
