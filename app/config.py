@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     telegram_webhook_url: str = ""
     telegram_webhook_secret: SecretStr = SecretStr("")
     cron_secret: SecretStr = SecretStr("")
+    demo_mode: bool = False
     web_host: str = "127.0.0.1"
     web_port: int = Field(default=8765, ge=1024, le=65535)
     enable_local_admin_server: bool = True

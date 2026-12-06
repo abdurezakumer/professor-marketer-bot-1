@@ -217,6 +217,12 @@ async def _dispatch_action(services: dict[str, object], admin_id: int, action: s
     config = services["config"]
     page = _page(params)
 
+    if config.demo_mode and action in {
+        "referrals.campaign_create", "referrals.campaign_update", "referrals.campaign_status",
+        "referrals.campaign_promote", "referrals.reward_approve", "referrals.withdrawal_decide",
+    }:
+        raise ValueError("Referral rewards and payouts are disabled in this free personal demo.")
+
     if action == "overview":
         return await asyncio.to_thread(_load_dashboard, config)
     if action == "content.list":

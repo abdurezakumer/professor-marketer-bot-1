@@ -174,7 +174,7 @@ def _progress_bar(percent: int) -> str:
     return "🟩" * blocks + "⬜" * (10 - blocks)
 
 
-def _project_dashboard_keyboard(project: dict[str, Any], files: list[dict[str, Any]]) -> InlineKeyboardMarkup:
+def _project_dashboard_keyboard(project: dict[str, Any], files: list[dict[str, Any]], demo_mode: bool = False) -> InlineKeyboardMarkup:
     project_id = str(project["id"])
     rows: list[list[InlineKeyboardButton]] = []
     keys = list(FIELDS)
@@ -204,7 +204,7 @@ def _project_dashboard_keyboard(project: dict[str, Any], files: list[dict[str, A
         if project.get("status") not in {"CANCELLED", "COMPLETED", "DELIVERED"}:
             rows.append([_button("📎 Upload Supporting Files", f"project:file:{project_id}:supporting"),
                          _button("📊 Upload Research Data", f"project:file:{project_id}:research")])
-        if project.get("status") == "QUOTED":
+        if project.get("status") == "QUOTED" and not demo_mode:
             rows.append([_button("✅ Accept quotation", f"project:quote:accept:{project_id}"), _button("Decline", f"project:quote:decline:{project_id}")])
         if project.get("status") == "DELIVERED":
             rows.append([_button("✅ Accept delivery", f"project:delivery:accept:{project_id}"), _button("🔄 Request revision", f"project:delivery:revision:{project_id}")])
@@ -237,7 +237,7 @@ async def _show_project_dashboard(update: Update, context: ContextTypes.DEFAULT_
         lines.extend(["", f"Progress: {int(project.get('progress_percent') or 0)}% · {_progress_bar(int(project.get('progress_percent') or 0))}"])
         if project.get("quoted_amount") is not None:
             lines.append(f"Quotation: {Decimal(str(project['quoted_amount'])):.2f} {escape(str(project.get('quote_currency') or 'ETB'))}")
-    await _show(update, context, "\n".join(lines), _project_dashboard_keyboard(project, files))
+    await _show(update, context, "\n".join(lines), _project_dashboard_keyboard(project, files, _services(context)["config"].demo_mode))
 
 
 async def show_user_projects(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -269,7 +269,7 @@ async def show_user_projects(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await _show(update, context, "\n".join(lines), InlineKeyboardMarkup(rows))
 
 
-def _status_keyboard(project: dict[str, Any], role: str) -> InlineKeyboardMarkup:
+def _status_keyboard(project: dict[str, Any], role: str, demo_mode: bool = False) -> InlineKeyboardMarkup:
     project_id = str(project["id"])
     status = str(project.get("status"))
     rows: list[list[InlineKeyboardButton]] = []
@@ -278,9 +278,9 @@ def _status_keyboard(project: dict[str, Any], role: str) -> InlineKeyboardMarkup
             rows.append([_button("Reject Project", f"project:admin:reject:{project_id}")])
         if status == "SUBMITTED":
             rows.append([_button("Mark Under Review", f"project:admin:review:{project_id}")])
-        if status in {"SUBMITTED", "UNDER_REVIEW"}:
+        if status in {"SUBMITTED", "UNDER_REVIEW"} and not demo_mode:
             rows.append([_button("💰 Set Quotation", f"project:admin:quote:{project_id}")])
-        if status == "AWAITING_PAYMENT":
+        if status == "AWAITING_PAYMENT" and not demo_mode:
             rows.append([_button("✅ Mark Payment Received", f"project:admin:paid:{project_id}")])
         if status in {"PAID", "ASSIGNED", "IN_PROGRESS", "REVISION_REQUESTED"}:
             rows.append([_button("👤 Assign Staff", f"project:admin:assign:{project_id}")])
@@ -307,7 +307,7 @@ def _status_keyboard(project: dict[str, Any], role: str) -> InlineKeyboardMarkup
             ])
         else:
             rows.append([_button("My Projects", "project:list"), _button("Main Dashboard", "user:main")])
-        if status == "QUOTED":
+        if status == "QUOTED" and not demo_mode:
             rows.append([_button("✅ Accept quotation", f"project:quote:accept:{project_id}"), _button("Decline", f"project:quote:decline:{project_id}")])
         if status == "DELIVERED":
             rows.append([_button("✅ Accept delivery", f"project:delivery:accept:{project_id}"), _button("🔄 Request revision", f"project:delivery:revision:{project_id}")])
@@ -359,21 +359,45 @@ async def _notify_customer(context: ContextTypes.DEFAULT_TYPE, project: dict[str
 
 
 async def _admin_project_detail(update: Update, context: ContextTypes.DEFAULT_TYPE, project: dict[str, Any]) -> None:
-    await _show(update, context, _detail_text(project), _status_keyboard(project, "ADMIN"))
+    await _show(update, context, _detail_text(project), _status_keyboard(project, "ADMIN", _services(context)["config"].demo_mode))
 
 
 async def _staff_project_detail(update: Update, context: ContextTypes.DEFAULT_TYPE, project: dict[str, Any]) -> None:
     files = await _repo(context).files(str(project["id"]))
     detail = _detail_text(project)
     detail += f"\n\nProject files recorded: {len(files)}. Customer content stays limited to assigned staff and administrators."
-    await _show(update, context, detail, _status_keyboard(project, "STAFF"))
+    await _show(update, context, detail, _status_keyboard(project, "STAFF", _services(context)["config"].demo_mode))
 
 
-async def _send_file_to_chat(context: ContextTypes.DEFAULT_TYPE, chat_id: int, file_row: dict[str, Any]) -> bool:
+def _split_telegram_text(text: str, max_utf16_units: int = 3500) -> list[str]:
+    chunks: list[str] = []
+    current: list[str] = []
+    units = 0
+    for char in text:
+        char_units = len(char.encode("utf-16-le")) // 2
+        if current and units + char_units > max_utf16_units:
+            chunks.append("".join(current))
+            current = []
+            units = 0
+        current.append(char)
+        units += char_units
+    if current:
+        chunks.append("".join(current))
+    return chunks
+
+
+async def _send_file_to_chat(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    file_row: dict[str, Any],
+    *,
+    project_code: str | None = None,
+) -> bool:
     file_id = str(file_row.get("telegram_file_id") or "")
     if not file_id:
         return False
-    caption = f"{escape(str(file_row.get('file_name') or 'Project file')[:180])} · {escape(str(file_row.get('category') or '').replace('_', ' ').title())}"
+    prefix = f"<b>{escape(project_code)}</b> · " if project_code else ""
+    caption = f"{prefix}{escape(str(file_row.get('file_name') or 'Project file')[:180])} · {escape(str(file_row.get('category') or '').replace('_', ' ').title())}"
     try:
         if file_row.get("telegram_media_type") == "PHOTO":
             await context.bot.send_photo(chat_id=chat_id, photo=file_id, caption=caption, parse_mode="HTML")
@@ -385,18 +409,44 @@ async def _send_file_to_chat(context: ContextTypes.DEFAULT_TYPE, chat_id: int, f
         return False
 
 
+async def _deliver_submission_to_admins(
+    context: ContextTypes.DEFAULT_TYPE,
+    project: dict[str, Any],
+    files: list[dict[str, Any]],
+) -> None:
+    config = _services(context)["config"]
+    project_code = str(project.get("project_code") or "Project")
+    notes = [
+        ("Project instructions", str(project.get("instructions") or "").strip()),
+        ("Additional notes", str(project.get("additional_notes") or "").strip()),
+    ]
+    for admin_id in config.admin_ids:
+        for label, value in notes:
+            if not value:
+                continue
+            text = f"{project_code} · {label}:\n{value}"
+            for chunk in _split_telegram_text(text):
+                try:
+                    await context.bot.send_message(chat_id=admin_id, text=chunk)
+                except TelegramError as exc:
+                    logger.warning("Project brief could not be sent directly to an administrator", extra={"error_type": type(exc).__name__})
+                    break
+        for file_row in files:
+            await _send_file_to_chat(context, admin_id, file_row, project_code=project_code)
+
+
 async def _send_files(update: Update, context: ContextTypes.DEFAULT_TYPE, project: dict[str, Any], *, category: str | None = None) -> None:
     rows = await _repo(context).files(str(project["id"]), category)
     if not rows:
-        await _show(update, context, "No files have been uploaded for this project yet.", _status_keyboard(project, "ADMIN" if update.effective_user and update.effective_user.id in _services(context)["config"].admin_ids else "STAFF"))
+        await _show(update, context, "No files have been uploaded for this project yet.", _status_keyboard(project, "ADMIN" if update.effective_user and update.effective_user.id in _services(context)["config"].admin_ids else "STAFF", _services(context)["config"].demo_mode))
         return
     actor = update.effective_user
     chat_id = update.effective_chat.id if update.effective_chat else (actor.id if actor else 0)
     if not chat_id:
         return
-    await _show(update, context, f"Sending {len(rows)} project file(s) to this private chat…", _status_keyboard(project, "ADMIN" if actor and actor.id in _services(context)["config"].admin_ids else "STAFF"))
+    await _show(update, context, f"Sending {len(rows)} project file(s) to this private chat…", _status_keyboard(project, "ADMIN" if actor and actor.id in _services(context)["config"].admin_ids else "STAFF", _services(context)["config"].demo_mode))
     for row in rows:
-        await _send_file_to_chat(context, chat_id, row)
+        await _send_file_to_chat(context, chat_id, row, project_code=str(project.get("project_code") or ""))
 
 
 async def _admin_queue(update: Update, context: ContextTypes.DEFAULT_TYPE, status: str | None = None) -> None:
@@ -477,9 +527,19 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not update.effective_chat or update.effective_chat.type != "private":
         await query.answer("Use academic project menus in a private chat with the bot.", show_alert=True)
         return
-    await query.answer()
     data = query.data or ""
     config = _services(context)["config"]
+    if config.demo_mode and (
+        data.startswith("project:admin:quote:")
+        or data.startswith("project:admin:paid:")
+        or data.startswith("project:quote:accept:")
+        or data.startswith("project:quote:decline:")
+    ):
+        await query.answer("Project quotations and payment confirmation are disabled in this free demo.", show_alert=True)
+        await _show(update, context, "Project quotations and payment confirmation are disabled in this free personal demo.",
+                    InlineKeyboardMarkup([[_button("My Projects", "project:list"), _button("Main Dashboard", "user:main")]]))
+        return
+    await query.answer()
     admin = user.id in config.admin_ids
     context.user_data.pop("academic_project_pending", None)
     context.user_data.pop("customer_dashboard_pending", None)
@@ -619,9 +679,9 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 return
             final_files = await _repo(context).files(project_id, "FINAL_DELIVERABLES")
             if not final_files:
-                await _show(update, context, "Upload at least one final deliverable before sending it to the customer.", _status_keyboard(project, "ADMIN"))
+                await _show(update, context, "Upload at least one final deliverable before sending it to the customer.", _status_keyboard(project, "ADMIN", _services(context)["config"].demo_mode))
                 return
-            await _show(update, context, f"Sending {len(final_files)} deliverable(s) to the customer…", _status_keyboard(project, "ADMIN"))
+            await _show(update, context, f"Sending {len(final_files)} deliverable(s) to the customer…", _status_keyboard(project, "ADMIN", _services(context)["config"].demo_mode))
             sent = 0
             delivery_error = False
             for file_row in final_files:
@@ -640,7 +700,7 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                     break
             if delivery_error or sent != len(final_files):
                 project = await _repo(context).update_admin(project_id, {"status": "DELIVERY_RECONCILIATION"}, user.id, "DELIVERY_NEEDS_RECONCILIATION", {"confirmed_files_sent": sent, "total_files": len(final_files)}) or project
-                await _show(update, context, "Telegram's response for at least one file was uncertain. Check the customer's chat before retrying. Confirm delivery if all files arrived, or explicitly authorize retry after checking.", _status_keyboard(project, "ADMIN"))
+                await _show(update, context, "Telegram's response for at least one file was uncertain. Check the customer's chat before retrying. Confirm delivery if all files arrived, or explicitly authorize retry after checking.", _status_keyboard(project, "ADMIN", _services(context)["config"].demo_mode))
                 return
             project = await _repo(context).update_admin(project_id, {
                 "status": "DELIVERED", "delivered_at": datetime.now(timezone.utc).isoformat(),
@@ -786,13 +846,25 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 message = "Complete these required items before submitting: " + ", ".join(missing) + "." if missing else "This project was already submitted or could not be submitted."
                 await _show(update, context, escape(message), InlineKeyboardMarkup([[_button("Return to Project", f"project:open:{project_id}")]]))
                 return
+            files = await _repo(context).files(project_id)
+            customer_name = user.full_name or user.first_name or "Telegram customer"
+            username = f"@{user.username}" if user.username else "Not set"
             await _notify_admins(context,
                 f"🔔 <b>New Academic Project</b>\nProject: <code>{escape(project['project_code'])}</code>\n"
                 f"Type: {escape(SERVICE_LABELS.get(str(project['service_type']), str(project['service_type'])))}\n"
                 f"Title: {escape(str(project.get('project_title') or 'Not set'))}\nCustomer Telegram ID: <code>{user.id}</code>\n"
-                f"Deadline: {escape(str(project.get('deadline') or 'Not specified'))}\nStatus: Submitted",
+                f"Customer: {escape(customer_name[:120])} · {escape(username)}\n"
+                f"Course: {escape(str(project.get('course_subject') or 'Not provided'))}\n"
+                f"University: {escape(str(project.get('university') or 'Not provided'))}\n"
+                f"Department: {escape(str(project.get('department') or 'Not provided'))}\n"
+                f"Academic level: {escape(str(project.get('academic_level') or 'Not provided'))}\n"
+                f"Pages / words: {escape(str(project.get('pages_word_count') or 'Not provided'))}\n"
+                f"Referencing: {escape(str(project.get('referencing_style') or 'Not provided'))}\n"
+                f"Deadline: {escape(str(project.get('deadline') or 'Not specified'))}\n"
+                f"Attachments: {len(files)} · instructions and files follow below\nStatus: Submitted",
                 InlineKeyboardMarkup([[_button("📋 Open Project", f"project:admin:open:{project_id}"), _button("📁 View Files", f"project:admin:files:{project_id}")]]),
             )
+            await _deliver_submission_to_admins(context, project, files)
             await _show_project_dashboard(update, context, project)
             return
         if data.startswith("project:cancel:"):
@@ -897,6 +969,10 @@ async def project_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return False
     if not update.effective_chat or update.effective_chat.type != "private":
         return False
+    if pending.get("kind") == "quote" and _services(context)["config"].demo_mode:
+        context.user_data.pop("academic_project_pending", None)
+        await reply_localized(message, "Project quotations are disabled in this free personal demo.", user.id)
+        return True
     kind = pending.get("kind")
     raw = (message.text or "").strip()
     project_id = str(pending.get("project_id") or "")
@@ -957,7 +1033,7 @@ async def project_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 ]])
                 await _notify_customer(context, changed,
                     f"Quotation for <b>{escape(changed['project_code'])}</b>: <b>{value:.2f} ETB</b>. Accepting the quote does not confirm payment; an administrator will verify payment separately.", keyboard)
-                await _show(update, context, f"Quotation sent for <code>{escape(changed['project_code'])}</code>: {value:.2f} ETB.", _status_keyboard(changed, "ADMIN"))
+                await _show(update, context, f"Quotation sent for <code>{escape(changed['project_code'])}</code>: {value:.2f} ETB.", _status_keyboard(changed, "ADMIN", _services(context)["config"].demo_mode))
             return True
         if kind == "assign_staff":
             if user.id not in _services(context)["config"].admin_ids:
@@ -989,7 +1065,7 @@ async def project_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
                     )
                 except TelegramError:
                     await _notify_admins(context, f"Project <code>{escape(changed['project_code'])}</code> was assigned, but Telegram could not message staff user <code>{staff_id}</code>. They must start the bot before notifications can be delivered.")
-                await _show(update, context, f"Project assigned to Telegram user <code>{staff_id}</code>.", _status_keyboard(changed, "ADMIN"))
+                await _show(update, context, f"Project assigned to Telegram user <code>{staff_id}</code>.", _status_keyboard(changed, "ADMIN", _services(context)["config"].demo_mode))
             return True
         if kind == "revision":
             project = await _repo(context).get_for_user(project_id, user.id)
@@ -1098,18 +1174,20 @@ async def project_file_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
     context.user_data.pop("academic_project_pending", None)
     if role == "CUSTOMER" and project.get("status") not in {"DRAFT", "CANCELLED"}:
         await _notify_admins(context, f"📎 New customer file for <code>{escape(project['project_code'])}</code>: {escape(file_name[:160])} ({escape(category.replace('_', ' ').title())}).", InlineKeyboardMarkup([[_button("Open Project", f"project:admin:open:{project_id}"), _button("View Files", f"project:admin:files:{project_id}")]]))
+        for admin_id in _services(context)["config"].admin_ids:
+            await _send_file_to_chat(context, admin_id, saved, project_code=str(project.get("project_code") or ""))
     elif role == "STAFF":
         await _notify_admins(context, f"📎 Staff uploaded a working file for <code>{escape(project['project_code'])}</code>: {escape(file_name[:160])}.", InlineKeyboardMarkup([[_button("Open Project", f"project:admin:open:{project_id}")]]))
     if role == "ADMIN":
         project = await _repo(context).get_for_admin(project_id)
         await reply_localized(message, f"Saved {file_name} to {escape(category.replace('_', ' ').title())}.", user.id)
         if project:
-            await _show(update, context, _detail_text(project), _status_keyboard(project, "ADMIN"))
+            await _show(update, context, _detail_text(project), _status_keyboard(project, "ADMIN", _services(context)["config"].demo_mode))
     elif role == "STAFF":
         project = await _repo(context).get_for_staff(project_id, user.id)
         await reply_localized(message, f"Saved {file_name} to {escape(category.replace('_', ' ').title())}.", user.id)
         if project:
-            await _show(update, context, _detail_text(project), _status_keyboard(project, "STAFF"))
+            await _show(update, context, _detail_text(project), _status_keyboard(project, "STAFF", _services(context)["config"].demo_mode))
     else:
         project = await _repo(context).get_for_user(project_id, user.id)
         await reply_localized(message, f"File received: {file_name}. It has been linked to project {escape(project['project_code']) if project else ''}.", user.id)

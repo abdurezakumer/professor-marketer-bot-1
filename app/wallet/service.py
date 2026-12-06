@@ -17,6 +17,10 @@ class SystemCoinWalletService:
         self.config = config
         self.verifier = DirectReceiptVerifier(config)
 
+    def _require_enabled(self) -> None:
+        if self.config.demo_mode:
+            raise ValueError("System coin top-ups are disabled in this free personal demo.")
+
     async def balance(self, telegram_user_id: int) -> Decimal:
         row = result_one(await self.db.execute(
             self.db.client.table("system_coin_wallets").select("balance")
@@ -51,6 +55,7 @@ class SystemCoinWalletService:
         receipt_fingerprint: str | None,
         idempotency_key: UUID,
     ) -> dict[str, Any]:
+        self._require_enabled()
         result = await self.db.rpc("submit_system_coin_topup_receipt", {
             "p_telegram_user_id": telegram_user_id,
             "p_amount": str(coin_amount),
@@ -78,6 +83,7 @@ class SystemCoinWalletService:
         transaction_id: str,
         submitted_text: str = "",
     ) -> tuple[dict[str, Any], ReceiptVerification]:
+        self._require_enabled()
         verification = await self.verifier.verify(provider, transaction_id, submitted_text)
         amount_expected = None
         auto_credit = False
@@ -183,6 +189,7 @@ class SystemCoinWalletService:
         decision: str,
         review_note: str | None = None,
     ) -> dict[str, Any]:
+        self._require_enabled()
         result = result_one(await self.db.rpc("decide_system_coin_topup", {
             "p_request_id": str(request_id),
             "p_admin_telegram_user_id": admin_telegram_user_id,

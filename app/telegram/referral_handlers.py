@@ -140,6 +140,13 @@ async def _show_customer_dashboard(update: Update, context: ContextTypes.DEFAULT
     user = update.effective_user
     if not user:
         return
+    if _services(context)["config"].demo_mode:
+        await _show(
+            update,
+            "<b>Referral Program · Demo</b>\nReferral tracking, earnings, and payouts are disabled in this free personal demo.",
+            InlineKeyboardMarkup([[_button("Main Dashboard", "user:main")]]),
+        )
+        return
     rows = await _services(context)["referrals"].dashboard(user.id)
     if not rows:
         active = await _services(context)["referrals"].active_campaigns()
@@ -819,6 +826,9 @@ async def referral_customer_callback(update: Update, context: ContextTypes.DEFAU
     context.user_data.pop("customer_dashboard_pending", None)
     context.user_data.pop("wallet_pending", None)
     data = query.data or ""
+    if _services(context)["config"].demo_mode:
+        await _show_customer_dashboard(update, context)
+        return
     try:
         if data == "ref:home":
             await _show_customer_dashboard(update, context)

@@ -76,15 +76,16 @@ async def post_init(application: Application) -> None:
     worker = PublishingWorker(services["config"], services["content"], application.bot)
     services["worker"] = worker
     services["worker_task"] = application.create_task(worker.run(), name="persistent-publishing-worker")
-    try:
-        await services["referrals"].ensure_service_commission_campaign()
-        await services["referrals"].active_campaigns()
-    except Exception:
-        logger.warning("Automatic referral commission is unavailable; referral campaign processing is disabled", exc_info=True)
-    else:
-        referral_worker = ReferralLifecycleWorker(services["config"], services["referrals"], application.bot)
-        services["referral_worker"] = referral_worker
-        services["referral_worker_task"] = application.create_task(referral_worker.run(), name="referral-campaign-lifecycle-worker")
+    if not services["config"].demo_mode:
+        try:
+            await services["referrals"].ensure_service_commission_campaign()
+            await services["referrals"].active_campaigns()
+        except Exception:
+            logger.warning("Automatic referral commission is unavailable; referral campaign processing is disabled", exc_info=True)
+        else:
+            referral_worker = ReferralLifecycleWorker(services["config"], services["referrals"], application.bot)
+            services["referral_worker"] = referral_worker
+            services["referral_worker_task"] = application.create_task(referral_worker.run(), name="referral-campaign-lifecycle-worker")
     try:
         await services["crm"].followup_settings()
     except Exception:
@@ -161,9 +162,9 @@ def build_application(*, webhook_mode: bool = False) -> Application:
         Application.builder()
         .token(config.telegram_bot_token.get_secret_value())
         .rate_limiter(AIORateLimiter())
-        .post_init(post_init)
-        .post_shutdown(post_shutdown)
     )
+    if not webhook_mode:
+        builder = builder.post_init(post_init).post_shutdown(post_shutdown)
     if webhook_mode:
         from app.telegram.webhook_runtime import SupabaseTelegramPersistence
 

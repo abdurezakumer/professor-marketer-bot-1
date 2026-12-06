@@ -42,11 +42,10 @@ async def _show(update: Update, text: str, keyboard: InlineKeyboardMarkup | None
         )
 
 
-def _wallet_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [_button("➕ Top Up Coins", "wallet:topup")],
-        [_button("Main Dashboard", "user:main")],
-    ])
+def _wallet_keyboard(demo_mode: bool = False) -> InlineKeyboardMarkup:
+    rows = [] if demo_mode else [[_button("➕ Top Up Coins", "wallet:topup")]]
+    rows.append([_button("Main Dashboard", "user:main")])
+    return InlineKeyboardMarkup(rows)
 
 
 def _provider_keyboard() -> InlineKeyboardMarkup:
@@ -124,7 +123,10 @@ async def show_user_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         )
         return
 
+    demo_mode = _services(context)["config"].demo_mode
     lines = [f"<b>💼 System Coin Wallet</b>\nBalance: <b>{balance:.2f} coins</b>"]
+    if demo_mode:
+        lines.append("\nTop-ups are disabled in this free personal demo.")
     if requests:
         lines.append("\n<b>Recent top-ups</b>")
         for request in requests[:5]:
@@ -146,7 +148,7 @@ async def show_user_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             label = str(entry.get("entry_type") or "ACTIVITY").replace("_", " ").title()
             date = str(entry.get("created_at") or "")[:10]
             lines.append(f"• {escape(label)} · {Decimal(str(entry.get('amount') or 0)):+.2f} · {escape(date)}")
-    await _show(update, "\n".join(lines), _wallet_keyboard())
+    await _show(update, "\n".join(lines), _wallet_keyboard(demo_mode))
 
 
 async def wallet_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -157,9 +159,13 @@ async def wallet_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not update.effective_chat or update.effective_chat.type != "private":
         await query.answer(translate("Open the bot in a private chat to use your wallet.", user.id), show_alert=True)
         return
-    await query.answer()
     context.user_data.pop("customer_dashboard_pending", None)
     data = query.data or ""
+    if data == "wallet:topup" and _services(context)["config"].demo_mode:
+        await query.answer("Coin top-ups are disabled in this free demo.", show_alert=True)
+        await show_user_wallet(update, context)
+        return
+    await query.answer()
     if data == "wallet:home":
         context.user_data.pop("wallet_pending", None)
         await show_user_wallet(update, context)
@@ -207,6 +213,10 @@ async def wallet_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     user = update.effective_user
     if not isinstance(action, dict) or not message or not user:
         return False
+    if _services(context)["config"].demo_mode:
+        context.user_data.pop("wallet_pending", None)
+        await reply_localized(message, "Coin top-ups are disabled in this free personal demo.", user.id)
+        return True
     if not update.effective_chat or update.effective_chat.type != "private":
         return False
     value = (message.text or message.caption or "").strip()
@@ -385,6 +395,11 @@ async def wallet_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
         return
     if not update.effective_chat or update.effective_chat.type != "private":
         await query.answer("Open the admin dashboard in a private chat.", show_alert=True)
+        return
+    if _services(context)["config"].demo_mode:
+        await query.answer("Top-up approvals are disabled in this free personal demo.", show_alert=True)
+        await _show(update, "System coin top-ups and approvals are disabled in this free personal demo.",
+                    InlineKeyboardMarkup([[_button("Admin Dashboard", "mkt:main")]]))
         return
     await query.answer()
     data = query.data or ""

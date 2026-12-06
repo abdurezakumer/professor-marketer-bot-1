@@ -213,13 +213,14 @@ async def run_scheduled_tasks(application: Any) -> dict[str, int]:
     except Exception:
         logger.exception("Scheduled Telegram membership checks failed")
 
-    try:
-        await services["referrals"].ensure_service_commission_campaign()
-        await services["referrals"].active_campaigns()
-        referral_worker = ReferralLifecycleWorker(services["config"], services["referrals"], application.bot)
-        counts["referrals"] = len(await referral_worker.run_once())
-    except Exception:
-        logger.exception("Scheduled referral lifecycle processing failed")
+    if not services["config"].demo_mode:
+        try:
+            await services["referrals"].ensure_service_commission_campaign()
+            await services["referrals"].active_campaigns()
+            referral_worker = ReferralLifecycleWorker(services["config"], services["referrals"], application.bot)
+            counts["referrals"] = len(await referral_worker.run_once())
+        except Exception:
+            logger.exception("Scheduled referral lifecycle processing failed")
 
     try:
         publishing_worker = PublishingWorker(services["config"], services["content"], application.bot)

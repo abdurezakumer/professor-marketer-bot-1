@@ -149,7 +149,7 @@ class handler(BaseHTTPRequestHandler):
                         "scheduler_running": None,
                         "referral_worker_running": None,
                         "crm_worker_running": None,
-                        "worker_status_note": "Scheduled publishing, referrals, CRM follow-ups, and membership checks run through the authenticated Vercel Cron endpoint.",
+                        "worker_status_note": "Scheduled publishing, referrals, CRM follow-ups, and membership checks are triggered by Supabase Cron. See Supabase Cron and Vercel function logs for worker activity.",
                     })
             body = json.dumps(data, ensure_ascii=False, default=str, separators=(",", ":")).encode("utf-8")
             self._respond(HTTPStatus.OK, "application/json; charset=utf-8", body)

@@ -2,16 +2,10 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
     "api/index.py": {
-      "maxDuration": 300,
+      "maxDuration": 60,
       "regions": ["lhr1"]
     }
   },
-  "crons": [
-    {
-      "path": "/api/cron/run",
-      "schedule": "* * * * *"
-    }
-  ],
   "rewrites": [
     {
       "source": "/(.*)",

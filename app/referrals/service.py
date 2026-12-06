@@ -24,6 +24,10 @@ class ReferralService:
         self.config = config
         self.notification_sender = None
 
+    def _require_rewards_enabled(self) -> None:
+        if self.config.demo_mode:
+            raise ValueError("Referral earnings and payouts are disabled in this free personal demo.")
+
     async def _notify(self, telegram_user_id: int, message: str) -> None:
         if not self.notification_sender:
             return
@@ -39,6 +43,7 @@ class ReferralService:
             logger.exception("Referral event notification failed", extra={"telegram_user_id": telegram_user_id})
 
     async def create_campaign(self, draft: ReferralCampaignDraft, admin_id: int, idempotency_key: UUID) -> dict[str, Any]:
+        self._require_rewards_enabled()
         if draft.reward_percentage is not None and draft.reward_percentage > Decimal(str(self.config.max_referral_reward_percentage)):
             raise ValueError(f"Reward percentage exceeds the configured {self.config.max_referral_reward_percentage:g}% system maximum.")
         payload = draft.model_dump(mode="json")
@@ -67,6 +72,7 @@ class ReferralService:
         return result_rows(await self.db.execute(query))
 
     async def set_campaign_status(self, campaign_id: UUID, status: str, admin_id: int) -> dict[str, Any]:
+        self._require_rewards_enabled()
         if status not in {"ACTIVE", "PAUSED", "CANCELLED"}:
             raise ValueError("Unsupported campaign status change.")
         row = result_one(await self.db.rpc("set_referral_campaign_status", {
@@ -80,6 +86,7 @@ class ReferralService:
         return await self.set_campaign_status(campaign_id, "ACTIVE", admin_id)
 
     async def update_campaign_draft(self, campaign_id: UUID, draft: ReferralCampaignDraft, admin_id: int) -> dict[str, Any]:
+        self._require_rewards_enabled()
         if draft.reward_percentage is not None and draft.reward_percentage > Decimal(str(self.config.max_referral_reward_percentage)):
             raise ValueError(f"Reward percentage exceeds the configured {self.config.max_referral_reward_percentage:g}% system maximum.")
         row = result_one(await self.db.rpc("update_referral_campaign_draft", {
@@ -148,6 +155,8 @@ class ReferralService:
         return result_rows(result)
 
     async def ensure_service_commission_campaign(self) -> dict[str, Any]:
+        if self.config.demo_mode:
+            return {}
         percentage = Decimal(str(self.config.referral_service_commission_percentage))
         if percentage > Decimal(str(self.config.max_referral_reward_percentage)):
             raise ValueError("REFERRAL_SERVICE_COMMISSION_PERCENTAGE exceeds MAX_REFERRAL_REWARD_PERCENTAGE.")
@@ -158,6 +167,7 @@ class ReferralService:
         })) or {}
 
     async def accept_campaign_terms(self, telegram_user_id: int, campaign_id: UUID) -> dict[str, Any]:
+        self._require_rewards_enabled()
         code = secrets.token_hex(8).upper()
         row = result_one(await self.db.rpc("register_referral_participant", {
             "p_telegram_user_id": telegram_user_id,
@@ -169,6 +179,8 @@ class ReferralService:
         return row
 
     async def attribute_start(self, code: str, referred_telegram_user_id: int) -> dict[str, Any] | None:
+        if self.config.demo_mode:
+            return None
         if not code or not (6 <= len(code) <= 32) or not code.isalnum():
             return None
         return result_one(await self.db.rpc("record_referral_start", {
@@ -194,7 +206,9 @@ class ReferralService:
         return result_rows(await self.db.rpc("referral_participant_dashboard", {"p_telegram_user_id": telegram_user_id}))
 
     async def ensure_service_commission_participant(self, telegram_user_id: int) -> dict[str, Any] | None:
-        """Provision the evergreen service referral link automatically for each active bot user."""
+        """Provision an automatic commission link when referral rewards are enabled."""
+        if self.config.demo_mode:
+            return None
         campaigns = await self.active_campaigns()
         campaign = next((row for row in campaigns if row.get("system_campaign_key") == "service_commission_1y"), None)
         if not campaign:
@@ -243,6 +257,7 @@ class ReferralService:
         self, participant_id: UUID, telegram_user_id: int, amount: Decimal, currency: str, payout_method: str, payout_details: str,
         idempotency_key: UUID | None = None,
     ) -> dict[str, Any]:
+        self._require_rewards_enabled()
         encrypted = encrypt_payout_details(payout_details, self.config.referral_payout_encryption_key.get_secret_value() or None)
         masked = mask_payout_details(payout_details)
         return await self.request_withdrawal_encrypted(
@@ -253,6 +268,7 @@ class ReferralService:
         self, participant_id: UUID, telegram_user_id: int, amount: Decimal, currency: str, payout_method: str,
         ciphertext: str, masked: str, idempotency_key: UUID,
     ) -> dict[str, Any]:
+        self._require_rewards_enabled()
         row = result_one(await self.db.rpc("request_referral_withdrawal", {
             "p_participant_id": str(participant_id),
             "p_telegram_user_id": telegram_user_id,
@@ -316,6 +332,7 @@ class ReferralService:
     async def decide_withdrawal(
         self, withdrawal_id: UUID, decision: str, admin_id: int, *, reason: str | None = None, payment_reference: str | None = None,
     ) -> dict[str, Any]:
+        self._require_rewards_enabled()
         if decision not in {"APPROVE", "REJECT", "PAID"}:
             raise ValueError("Unsupported withdrawal action.")
         row = result_one(await self.db.rpc("decide_referral_withdrawal", {
@@ -349,6 +366,7 @@ class ReferralService:
         ))
 
     async def approve_reward(self, reward_id: UUID, admin_id: int) -> dict[str, Any]:
+        self._require_rewards_enabled()
         row = result_one(await self.db.rpc("approve_referral_reward", {
             "p_reward_id": str(reward_id), "p_admin": admin_id,
         }))
@@ -364,6 +382,7 @@ class ReferralService:
         ))
 
     async def resolve_risk(self, event_id: UUID, outcome: str, admin_id: int, reason: str) -> dict[str, Any]:
+        self._require_rewards_enabled()
         if outcome not in {"CLEAR", "CONFIRM_VIOLATION"} or not reason.strip():
             raise ValueError("Choose a valid risk outcome and provide a reason.")
         row = result_one(await self.db.rpc("resolve_referral_risk_event", {
@@ -388,6 +407,7 @@ class ReferralService:
 
     async def on_qualifying_payment_verified(self, event: VerifiedPaymentEvent) -> dict[str, Any]:
         """Call only from a trusted order/payment backend after server-side verification."""
+        self._require_rewards_enabled()
         if event.payment_status != "VERIFIED" or event.refund_status != "NOT_REFUNDED":
             raise ValueError("Only verified, non-refunded payment events can enter referral processing.")
         row = result_one(await self.db.rpc("process_verified_referral_payment", {
@@ -401,6 +421,7 @@ class ReferralService:
 
     async def confirm_academic_project_payment(self, project_id: UUID, admin_id: int) -> dict[str, Any]:
         """Atomically confirm an admin-verified project payment and process its referral commission."""
+        self._require_rewards_enabled()
         row = result_one(await self.db.rpc("academic_project_confirm_payment", {
             "p_project": str(project_id),
             "p_admin": admin_id,
@@ -428,6 +449,7 @@ class ReferralService:
                 await self._notify(admin_id, f"Referral reward requires risk review. Reward ID: {result.get('reward_id')}.")
 
     async def on_payment_refunded(self, payment_id: str, refund_id: str, amount: Decimal, admin_or_service_actor: int) -> dict[str, Any]:
+        self._require_rewards_enabled()
         if amount <= 0:
             raise ValueError("Refund amount must be positive.")
         return result_one(await self.db.rpc("reverse_referral_payment_reward", {
