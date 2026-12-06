@@ -196,7 +196,7 @@ def _project_dashboard_keyboard(project: dict[str, Any], files: list[dict[str, A
     if project.get("status") == "DRAFT":
         completion = _completion(project, files)
         required = bool(project.get("project_title")) and (bool(project.get("instructions")) or instruction_uploaded)
-        rows.append([_button("✅ Review & Submit" if required else "📝 Complete Required Fields", f"project:submit:{project_id}")])
+        rows.append([_button("📨 Review & Send to Admin" if required else "➕ Add title and instructions", f"project:submit:{project_id}")])
         rows.append([_button("❌ Cancel Project", f"project:cancel:{project_id}"), _button("Main Dashboard", "user:main")])
         # completion is included in the text, while the callback layout remains compact.
     else:
@@ -214,26 +214,48 @@ def _project_dashboard_keyboard(project: dict[str, Any], files: list[dict[str, A
 async def _show_project_dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE, project: dict[str, Any]) -> None:
     files = await _repo(context).files(str(project["id"]))
     project_id = str(project["id"])
-    title = escape(str(project.get("project_title") or "Not set"))
     service = escape(SERVICE_LABELS.get(str(project.get("service_type")), str(project.get("service_type"))))
     status = STATUS_LABELS.get(str(project.get("status")), str(project.get("status")))
-    percent = _completion(project, files)
-    lines = [
-        f"<b>📋 Project {escape(str(project.get('project_code') or ''))}</b>",
-        f"Type: {service} · Status: <b>{escape(status)}</b>",
-        f"Title: {title}",
-        "",
-        "<b>PROJECT DETAILS</b>",
-    ]
-    for key, (label, _limit, _required) in FIELDS.items():
-        lines.append(f"{escape(label)}: {escape(_field_value(project, key))}")
-    lines.extend([
-        "", "<b>MATERIALS</b>",
-        f"Customer instructions: {'uploaded' if any(f.get('category') == 'CUSTOMER_INSTRUCTIONS' for f in files) else 'not uploaded'}",
-        f"Supporting files: {sum(f.get('category') == 'SUPPORTING_MATERIALS' for f in files)} · Research data: {sum(f.get('category') == 'RESEARCH_DATA' for f in files)}",
-        "", f"Completion: {percent}%", _progress_bar(percent),
-    ])
-    if project.get("status") != "DRAFT":
+    if project.get("status") == "DRAFT":
+        has_instruction_file = any(f.get("category") == "CUSTOMER_INSTRUCTIONS" for f in files)
+        provided = []
+        if project.get("project_title"):
+            provided.append("title")
+        if project.get("instructions") or has_instruction_file:
+            provided.append("instructions")
+        supporting_count = sum(f.get("category") == "SUPPORTING_MATERIALS" for f in files)
+        research_count = sum(f.get("category") == "RESEARCH_DATA" for f in files)
+        materials = []
+        if supporting_count:
+            materials.append(f"{supporting_count} supporting file(s)")
+        if research_count:
+            materials.append(f"{research_count} research file(s)")
+        lines = [
+            f"<b>📋 {service} · {escape(str(project.get('project_code') or ''))}</b>",
+            "<b>What do you already have ready to send?</b>",
+            "Choose any button below to send a detail or upload a file. Add what you have now; you can fill in the rest later.",
+            f"Already added: {escape(', '.join(provided) if provided else 'nothing yet')}",
+        ]
+        if materials:
+            lines.append(f"Files: {escape(' · '.join(materials))}")
+        lines.append("To send this project to the admin, add a title and instructions (written text or an instruction file).")
+    else:
+        percent = _completion(project, files)
+        lines = [
+            f"<b>📋 Project {escape(str(project.get('project_code') or ''))}</b>",
+            f"Type: {service} · Status: <b>{escape(status)}</b>",
+            f"Title: {escape(str(project.get('project_title') or 'Not set'))}",
+            "",
+            "<b>PROJECT DETAILS</b>",
+        ]
+        for key, (label, _limit, _required) in FIELDS.items():
+            lines.append(f"{escape(label)}: {escape(_field_value(project, key))}")
+        lines.extend([
+            "", "<b>MATERIALS</b>",
+            f"Customer instructions: {'uploaded' if any(f.get('category') == 'CUSTOMER_INSTRUCTIONS' for f in files) else 'not uploaded'}",
+            f"Supporting files: {sum(f.get('category') == 'SUPPORTING_MATERIALS' for f in files)} · Research data: {sum(f.get('category') == 'RESEARCH_DATA' for f in files)}",
+            "", f"Completion: {percent}%", _progress_bar(percent),
+        ])
         lines.extend(["", f"Progress: {int(project.get('progress_percent') or 0)}% · {_progress_bar(int(project.get('progress_percent') or 0))}"])
         if project.get("quoted_amount") is not None:
             lines.append(f"Quotation: {Decimal(str(project['quoted_amount'])):.2f} {escape(str(project.get('quote_currency') or 'ETB'))}")
