@@ -271,30 +271,52 @@ async def start_project_types(update: Update, context: ContextTypes.DEFAULT_TYPE
     )
 
 
-def _field_value(project: dict[str, Any], key: str) -> str:
-    value = project.get(key)
-    if not value:
-        return "Not set"
-    if key == "deadline":
-        return str(value)[:10]
-    return " ".join(str(value).split())[:72]
+def _intake_summary_lines(
+    project: dict[str, Any],
+    files: list[dict[str, Any]],
+    *,
+    include_instruction_text: bool = False,
+) -> list[str]:
+    service_type = str(project.get("service_type") or "").upper()
+    lines: list[str] = []
 
+    if service_type == "RESEARCH_PROPOSAL":
+        title = str(project.get("project_title") or "").strip()
+        level = str(project.get("academic_level") or "").strip()
+        deadline = str(project.get("deadline") or "").strip()
+        if title:
+            lines.append(f"Project title: {escape(title)}")
+        if level:
+            lines.append(f"Academic level: {escape(level)}")
+        if deadline:
+            lines.append(f"Deadline: {escape(deadline[:10])}")
+    elif service_type == "RESEARCH_PAPER":
+        level = str(project.get("academic_level") or "").strip()
+        deadline = str(project.get("deadline") or "").strip()
+        if level:
+            lines.append(f"Academic level: {escape(level)}")
+        if deadline:
+            lines.append(f"Deadline: {escape(deadline[:10])}")
+        proposal_count = sum(file.get("category") == "SUPPORTING_MATERIALS" for file in files)
+        data_count = sum(file.get("category") == "RESEARCH_DATA" for file in files)
+        if proposal_count:
+            lines.append(f"Proposal document: {proposal_count}")
+        if data_count:
+            lines.append(f"Recorded data files: {data_count}")
+    else:
+        project_file_count = sum(file.get("category") == "SUPPORTING_MATERIALS" for file in files)
+        if project_file_count:
+            lines.append(f"Project files: {project_file_count}")
 
-def _project_title_display(project: dict[str, Any]) -> str:
-    title = str(project.get("project_title") or "").strip()
-    if title:
-        return title
-    if str(project.get("service_type") or "").upper() != "RESEARCH_PROPOSAL":
-        return "Not required for this project type"
-    return "Not set"
-
-
-def _completion(project: dict[str, Any], files: list[dict[str, Any]]) -> int:
-    completed = sum(bool(project.get(key)) for key in FIELDS)
-    has_instruction_file = any(file.get("category") == "CUSTOMER_INSTRUCTIONS" for file in files)
-    if not project.get("instructions") and has_instruction_file:
-        completed += 1
-    return min(100, round(completed * 100 / len(FIELDS)))
+    instructions = str(project.get("instructions") or "").strip()
+    instruction_file = any(file.get("category") == "CUSTOMER_INSTRUCTIONS" for file in files)
+    if instructions and include_instruction_text:
+        lines.append(f"<b>Project instructions</b>:\n{escape(instructions[:1200])}")
+    elif instructions:
+        lines.append("Instructions received")
+    elif instruction_file:
+        lines.append("Instructions uploaded as a file")
+    return lines
 
 
 def _progress_bar(percent: int) -> str:
@@ -383,25 +405,16 @@ async def _show_project_dashboard(update: Update, context: ContextTypes.DEFAULT_
         else:
             lines.append("Everything needed is ready. Send the project to the admin when you are ready.")
     else:
-        percent = _completion(project, files)
         lines = [
             f"<b>📋 Project {escape(str(project.get('project_code') or ''))}</b>",
             f"Type: {service} · Status: <b>{escape(status)}</b>",
-            f"Title: {escape(_project_title_display(project))}",
             "",
-            "<b>PROJECT DETAILS</b>",
+            "<b>REQUEST SUMMARY</b>",
         ]
-        for key, (label, _limit, _required) in FIELDS.items():
-            if key == "project_title":
-                continue
-            lines.append(f"{escape(label)}: {escape(_field_value(project, key))}")
+        lines.extend(_intake_summary_lines(project, files))
         lines.extend([
-            "", "<b>MATERIALS</b>",
-            f"Customer instructions: {'uploaded' if any(f.get('category') == 'CUSTOMER_INSTRUCTIONS' for f in files) else 'not uploaded'}",
-            f"Supporting files: {sum(f.get('category') == 'SUPPORTING_MATERIALS' for f in files)} · Research data: {sum(f.get('category') == 'RESEARCH_DATA' for f in files)}",
-            "", f"Completion: {percent}%", _progress_bar(percent),
+            "", f"Progress: {int(project.get('progress_percent') or 0)}% · {_progress_bar(int(project.get('progress_percent') or 0))}",
         ])
-        lines.extend(["", f"Progress: {int(project.get('progress_percent') or 0)}% · {_progress_bar(int(project.get('progress_percent') or 0))}"])
         if project.get("quoted_amount") is not None:
             lines.append(f"Quotation: {Decimal(str(project['quoted_amount'])):.2f} {escape(str(project.get('quote_currency') or 'ETB'))}")
     await _show(update, context, "\n".join(lines), _project_dashboard_keyboard(project, files, _services(context)["config"].demo_mode))
@@ -481,20 +494,17 @@ def _status_keyboard(project: dict[str, Any], role: str, demo_mode: bool = False
     return InlineKeyboardMarkup(rows)
 
 
-def _detail_text(project: dict[str, Any]) -> str:
+def _detail_text(project: dict[str, Any], files: list[dict[str, Any]]) -> str:
     lines = [
         f"<b>📋 {escape(str(project.get('project_code') or 'Academic project'))}</b>",
         f"Type: {escape(SERVICE_LABELS.get(str(project.get('service_type')), str(project.get('service_type'))))}",
-        f"Title: {escape(_project_title_display(project))}",
         f"Status: <b>{escape(STATUS_LABELS.get(str(project.get('status')), str(project.get('status'))))}</b>",
         f"Progress: {int(project.get('progress_percent') or 0)}% {_progress_bar(int(project.get('progress_percent') or 0))}",
-        f"Deadline: {escape(str(project.get('deadline') or 'Not specified')[:10])}",
         f"Customer Telegram ID: <code>{project.get('telegram_user_id')}</code>",
+        "",
+        "<b>REQUEST SUMMARY</b>",
     ]
-    for key, (label, _limit, _required) in FIELDS.items():
-        if key == "project_title":
-            continue
-        lines.append(f"{escape(label)}: {escape(str(project.get(key) or 'Not set')[:600])}")
+    lines.extend(_intake_summary_lines(project, files, include_instruction_text=True))
     if project.get("quoted_amount") is not None:
         lines.append(f"Quotation: {Decimal(str(project['quoted_amount'])):.2f} {escape(str(project.get('quote_currency') or 'ETB'))}")
     if project.get("assigned_staff_telegram_user_id"):
@@ -528,12 +538,13 @@ async def _notify_customer(context: ContextTypes.DEFAULT_TYPE, project: dict[str
 
 
 async def _admin_project_detail(update: Update, context: ContextTypes.DEFAULT_TYPE, project: dict[str, Any]) -> None:
-    await _show(update, context, _detail_text(project), _status_keyboard(project, "ADMIN", _services(context)["config"].demo_mode))
+    files = await _repo(context).files(str(project["id"]))
+    await _show(update, context, _detail_text(project, files), _status_keyboard(project, "ADMIN", _services(context)["config"].demo_mode))
 
 
 async def _staff_project_detail(update: Update, context: ContextTypes.DEFAULT_TYPE, project: dict[str, Any]) -> None:
     files = await _repo(context).files(str(project["id"]))
-    detail = _detail_text(project)
+    detail = _detail_text(project, files)
     detail += f"\n\nProject files recorded: {len(files)}. Customer content stays limited to assigned staff and administrators."
     await _show(update, context, detail, _status_keyboard(project, "STAFF", _services(context)["config"].demo_mode))
 
@@ -1070,19 +1081,18 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             files = await _repo(context).files(project_id)
             customer_name = user.full_name or user.first_name or "Telegram customer"
             username = f"@{user.username}" if user.username else "Not set"
+            notice_lines = [
+                "🔔 <b>New Academic Project</b>",
+                f"Project: <code>{escape(project['project_code'])}</code>",
+                f"Type: {escape(SERVICE_LABELS.get(str(project['service_type']), str(project['service_type'])))}",
+                f"Customer Telegram ID: <code>{user.id}</code>",
+                f"Customer: {escape(customer_name[:120])} · {escape(username)}",
+                *_intake_summary_lines(project, files),
+                f"Attachments: {len(files)} · instructions and files follow below",
+                "Status: Submitted",
+            ]
             await _notify_admins(context,
-                f"🔔 <b>New Academic Project</b>\nProject: <code>{escape(project['project_code'])}</code>\n"
-                f"Type: {escape(SERVICE_LABELS.get(str(project['service_type']), str(project['service_type'])))}\n"
-                f"Title: {escape(_project_title_display(project))}\nCustomer Telegram ID: <code>{user.id}</code>\n"
-                f"Customer: {escape(customer_name[:120])} · {escape(username)}\n"
-                f"Course: {escape(str(project.get('course_subject') or 'Not provided'))}\n"
-                f"University: {escape(str(project.get('university') or 'Not provided'))}\n"
-                f"Department: {escape(str(project.get('department') or 'Not provided'))}\n"
-                f"Academic level: {escape(str(project.get('academic_level') or 'Not provided'))}\n"
-                f"Pages / words: {escape(str(project.get('pages_word_count') or 'Not provided'))}\n"
-                f"Referencing: {escape(str(project.get('referencing_style') or 'Not provided'))}\n"
-                f"Deadline: {escape(str(project.get('deadline') or 'Not specified'))}\n"
-                f"Attachments: {len(files)} · instructions and files follow below\nStatus: Submitted",
+                "\n".join(notice_lines),
                 InlineKeyboardMarkup([[_button("📋 Open Project", f"project:admin:open:{project_id}"), _button("📁 View Files", f"project:admin:files:{project_id}")]]),
             )
             await _deliver_submission_to_admins(context, project, files)
@@ -1277,10 +1287,11 @@ async def project_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
             context.user_data.pop("academic_project_pending", None)
             if changed:
                 await _notify_customer(context, changed, f"A staff member has been assigned to project <b>{escape(changed['project_code'])}</b>.")
+                deadline_line = f"\nDeadline: {escape(str(changed['deadline'])[:10])}" if changed.get("deadline") else ""
                 try:
                     await context.bot.send_message(
                         chat_id=staff_id,
-                        text=f"👨‍💻 <b>New Project Assigned</b>\nProject: <code>{escape(changed['project_code'])}</code>\nType: {escape(SERVICE_LABELS.get(str(changed['service_type']), str(changed['service_type'])))}\nDeadline: {escape(str(changed.get('deadline') or 'Not specified'))}",
+                        text=f"👨‍💻 <b>New Project Assigned</b>\nProject: <code>{escape(changed['project_code'])}</code>\nType: {escape(SERVICE_LABELS.get(str(changed['service_type']), str(changed['service_type'])))}{deadline_line}",
                         reply_markup=InlineKeyboardMarkup([[_button("📋 View Project", f"project:staff:open:{project_id}")]]),
                         parse_mode="HTML",
                     )
@@ -1403,12 +1414,14 @@ async def project_file_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
         project = await _repo(context).get_for_admin(project_id)
         await reply_localized(message, f"Saved {file_name} to {escape(category.replace('_', ' ').title())}.", user.id)
         if project:
-            await _show(update, context, _detail_text(project), _status_keyboard(project, "ADMIN", _services(context)["config"].demo_mode))
+            files = await _repo(context).files(project_id)
+            await _show(update, context, _detail_text(project, files), _status_keyboard(project, "ADMIN", _services(context)["config"].demo_mode))
     elif role == "STAFF":
         project = await _repo(context).get_for_staff(project_id, user.id)
         await reply_localized(message, f"Saved {file_name} to {escape(category.replace('_', ' ').title())}.", user.id)
         if project:
-            await _show(update, context, _detail_text(project), _status_keyboard(project, "STAFF", _services(context)["config"].demo_mode))
+            files = await _repo(context).files(project_id)
+            await _show(update, context, _detail_text(project, files), _status_keyboard(project, "STAFF", _services(context)["config"].demo_mode))
     else:
         project = await _repo(context).get_for_user(project_id, user.id)
         await reply_localized(message, f"File received: {file_name}. It has been linked to project {escape(project['project_code']) if project else ''}.", user.id)
