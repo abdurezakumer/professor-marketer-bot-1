@@ -15,6 +15,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppI
 from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters
 
+from app.ai.base import provider_failure_hint
 from app.ai.schemas import GenerationRequest, StructuredContent
 from app.i18n import load_user_language, reply_localized, set_cached_language, translate, translate_markup
 from app.marketing.analytics import format_analytics_report, period_range
@@ -710,11 +711,14 @@ async def _test_provider(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await _present(update, f"Connection test succeeded for {escape(provider_key)} / <code>{escape(active['active_model_id'])}</code>.", InlineKeyboardMarkup([_back()]))
     except Exception as exc:
         logger.warning("Provider connection test failed", extra={"provider": provider_key, "error_type": type(exc).__name__})
+        hint = provider_failure_hint(exc)
         await services["settings"].audit(
             _admin_id(update), "ai_provider_test_failed", "ai_provider_settings", "global",
             new={"provider": provider_key, "model_id": active["active_model_id"], "error_type": type(exc).__name__},
         )
-        await _present(update, "The provider test failed. Check the key, model ID, API access, and provider status. The active selection was not changed.", InlineKeyboardMarkup([_back()]))
+        await _present(update,
+            f"Provider test failed: {escape(hint)} The active selection was not changed.",
+            InlineKeyboardMarkup([_back()]))
 
 
 async def _view_provider(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

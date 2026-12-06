@@ -13,6 +13,7 @@ from app.ai.schemas import ErrorClass, NormalizedAIResponse, ProviderFailure, Re
 
 
 _GEMINI_SCHEMA_KEYWORDS_TO_OMIT = frozenset({
+    "const",
     "default",
     "format",
     "maxItems",
@@ -24,10 +25,9 @@ _GEMINI_SCHEMA_KEYWORDS_TO_OMIT = frozenset({
 def _gemini_json_schema(response_schema: type[BaseModel]) -> dict[str, Any]:
     """Build Gemini's JSON Schema subset and leave value checks to Pydantic.
 
-    Gemini structured output has rejected otherwise valid Pydantic schemas that
-    contain array ``maxItems`` bounds. String length bounds and defaults are not
-    part of the documented response JSON Schema subset either. The application
-    still validates these constraints after generation with ``model_validate``.
+    Gemini structured output accepts a JSON Schema subset. Drop unsupported
+    validation-only keywords such as ``const``, length and array bounds, then
+    enforce them in the application after generation with ``model_validate``.
     """
     schema = response_schema.model_json_schema()
 

@@ -59,6 +59,12 @@ FIELD_CODES = {
     "additional_notes": "n",
 }
 FIELD_KEYS_BY_CODE = {value: key for key, value in FIELD_CODES.items()}
+ACADEMIC_LEVELS = {
+    "diploma": "Diploma / Certificate",
+    "degree": "Bachelor's Degree",
+    "master": "Master's Degree",
+    "phd": "PhD / Doctorate",
+}
 FILE_CATEGORIES = {
     "instructions": ("CUSTOMER_INSTRUCTIONS", "Customer instructions"),
     "supporting": ("SUPPORTING_MATERIALS", "Supporting materials"),
@@ -129,32 +135,48 @@ def _has_customer_instructions(project: dict[str, Any], files: list[dict[str, An
     )
 
 
+def _skipped_items(project: dict[str, Any]) -> set[str]:
+    values = project.get("skipped_fields") or []
+    return {str(value) for value in values} if isinstance(values, (list, tuple, set)) else set()
+
+
+def _skipped_labels(project: dict[str, Any]) -> list[str]:
+    labels = [FIELDS[key][0] for key in FIELDS if key in _skipped_items(project)]
+    if "file:supporting" in _skipped_items(project):
+        service_type = str(project.get("service_type") or "").upper()
+        labels.append("Proposal document" if service_type == "RESEARCH_PAPER" else "Project file")
+    if "file:research" in _skipped_items(project):
+        labels.append("Recorded research data")
+    return labels
+
+
 def _missing_required_items(project: dict[str, Any], files: list[dict[str, Any]]) -> list[str]:
     service_type = str(project.get("service_type") or "").upper()
+    skipped = _skipped_items(project)
     missing: list[str] = []
     has_supporting_file = any(file.get("category") == "SUPPORTING_MATERIALS" for file in files)
     has_research_data = any(file.get("category") == "RESEARCH_DATA" for file in files)
 
     if service_type == "RESEARCH_PROPOSAL":
-        if not str(project.get("project_title") or "").strip():
+        if not str(project.get("project_title") or "").strip() and "project_title" not in skipped:
             missing.append("Project title")
-        if not str(project.get("academic_level") or "").strip():
+        if not str(project.get("academic_level") or "").strip() and "academic_level" not in skipped:
             missing.append("Academic level")
-        if not project.get("deadline"):
+        if not project.get("deadline") and "deadline" not in skipped:
             missing.append("Deadline")
     elif service_type == "RESEARCH_PAPER":
-        if not has_supporting_file:
+        if not has_supporting_file and "file:supporting" not in skipped:
             missing.append("Proposal document")
-        if not has_research_data:
+        if not has_research_data and "file:research" not in skipped:
             missing.append("Recorded data")
-        if not project.get("deadline"):
+        if not project.get("deadline") and "deadline" not in skipped:
             missing.append("Deadline")
-        if not str(project.get("academic_level") or "").strip():
+        if not str(project.get("academic_level") or "").strip() and "academic_level" not in skipped:
             missing.append("Academic level")
-    elif not has_supporting_file:
+    elif not has_supporting_file and "file:supporting" not in skipped:
         missing.append("Project file")
 
-    if not _has_customer_instructions(project, files):
+    if not _has_customer_instructions(project, files) and "instructions" not in skipped:
         missing.append("Project instructions")
     return missing
 
@@ -208,6 +230,7 @@ def _deadline_calendar(project_id: str, year: int, month: int, today: date) -> I
     if week:
         week.extend(_button("·", "project:noop") for _ in range(7 - len(week)))
         rows.append(week)
+    rows.append([_button("🟨 Skip deadline", f"project:skip:{project_id}:{FIELD_CODES['deadline']}")])
     rows.append([_button("Cancel", f"project:open:{project_id}")])
     return InlineKeyboardMarkup(rows)
 
@@ -237,28 +260,15 @@ async def _show(
     keyboard = translate_markup(keyboard, user_id)
     query = update.callback_query
     if query and query.message:
-        context.user_data["academic_project_menu"] = (query.message.chat_id, query.message.message_id)
         try:
             await query.edit_message_text(text, reply_markup=keyboard, parse_mode=parse_mode, disable_web_page_preview=True)
             return
         except BadRequest as exc:
             if "message is not modified" in str(exc).lower():
                 return
-    saved = context.user_data.get("academic_project_menu")
-    if saved:
-        try:
-            await context.bot.edit_message_text(
-                chat_id=saved[0], message_id=saved[1], text=text, reply_markup=keyboard,
-                parse_mode=parse_mode, disable_web_page_preview=True,
-            )
-            return
-        except TelegramError as exc:
-            logger.info("Could not refresh academic project menu", extra={"error_type": type(exc).__name__})
-            context.user_data.pop("academic_project_menu", None)
     message = update.effective_message
     if message:
-        sent = await message.reply_text(text, reply_markup=keyboard, parse_mode=parse_mode, disable_web_page_preview=True)
-        context.user_data["academic_project_menu"] = (sent.chat_id, sent.message_id)
+        await message.reply_text(text, reply_markup=keyboard, parse_mode=parse_mode, disable_web_page_preview=True)
 
 
 def _project_type_keyboard() -> InlineKeyboardMarkup:
@@ -298,31 +308,49 @@ def _intake_summary_lines(
         deadline = str(project.get("deadline") or "").strip()
         if title:
             lines.append(f"Project title: {escape(title)}")
+        elif "project_title" in _skipped_items(project):
+            lines.append("Project title: 🟨 Skipped")
         if level:
             lines.append(f"Academic level: {escape(level)}")
+        elif "academic_level" in _skipped_items(project):
+            lines.append("Academic level: 🟨 Skipped")
         if deadline:
             lines.append(f"Deadline: {escape(deadline[:10])}")
+        elif "deadline" in _skipped_items(project):
+            lines.append("Deadline: 🟨 Skipped")
     elif service_type == "RESEARCH_PAPER":
         level = str(project.get("academic_level") or "").strip()
         deadline = str(project.get("deadline") or "").strip()
         if level:
             lines.append(f"Academic level: {escape(level)}")
+        elif "academic_level" in _skipped_items(project):
+            lines.append("Academic level: 🟨 Skipped")
         if deadline:
             lines.append(f"Deadline: {escape(deadline[:10])}")
+        elif "deadline" in _skipped_items(project):
+            lines.append("Deadline: 🟨 Skipped")
         proposal_count = sum(file.get("category") == "SUPPORTING_MATERIALS" for file in files)
         data_count = sum(file.get("category") == "RESEARCH_DATA" for file in files)
         if proposal_count:
             lines.append(f"Proposal document: {proposal_count}")
+        elif "file:supporting" in _skipped_items(project):
+            lines.append("Proposal document: 🟨 Skipped")
         if data_count:
             lines.append(f"Recorded data files: {data_count}")
+        elif "file:research" in _skipped_items(project):
+            lines.append("Recorded data: 🟨 Skipped")
     else:
         project_file_count = sum(file.get("category") == "SUPPORTING_MATERIALS" for file in files)
         if project_file_count:
             lines.append(f"Project files: {project_file_count}")
+        elif "file:supporting" in _skipped_items(project):
+            lines.append("Project file: 🟨 Skipped")
 
     instructions = str(project.get("instructions") or "").strip()
     instruction_file = any(file.get("category") == "CUSTOMER_INSTRUCTIONS" for file in files)
-    if instructions and include_instruction_text:
+    if "instructions" in _skipped_items(project):
+        lines.append("Project instructions: 🟨 Skipped")
+    elif instructions and include_instruction_text:
         lines.append(f"<b>Project instructions</b>:\n{escape(instructions[:1200])}")
     elif instructions:
         lines.append("Instructions received")
@@ -336,6 +364,30 @@ def _progress_bar(percent: int) -> str:
     return "🟩" * blocks + "⬜" * (10 - blocks)
 
 
+def _customer_progress_notice(project: dict[str, Any], percent: int, note: str) -> str:
+    service = SERVICE_LABELS.get(str(project.get("service_type") or ""), "Academic project")
+    title = str(project.get("project_title") or "").strip()
+    status = STATUS_LABELS.get(str(project.get("status") or ""), str(project.get("status") or ""))
+    lines = [
+        "📊 <b>Detailed project progress update</b>",
+        f"Project: <code>{escape(str(project.get('project_code') or ''))}</code>",
+        f"Type: {escape(service)}",
+    ]
+    if title:
+        lines.append(f"Title: {escape(title[:180])}")
+    lines.extend([
+        f"Status: <b>{escape(status)}</b>",
+        "<b>Work completed</b>",
+        escape(note),
+        "",
+        f"Completion: <b>{percent}%</b>",
+        _progress_bar(percent),
+    ])
+    if percent == 100:
+        lines.append("The work has moved to quality review before delivery.")
+    return "\n".join(lines)
+
+
 def _project_dashboard_keyboard(
     project: dict[str, Any],
     files: list[dict[str, Any]],
@@ -345,13 +397,16 @@ def _project_dashboard_keyboard(
     project_id = str(project["id"])
     rows: list[list[InlineKeyboardButton]] = []
     keys = list(_draft_field_keys(project)) if project.get("status") == "DRAFT" else []
+    skipped = _skipped_items(project)
     field_rows: list[list[InlineKeyboardButton]] = []
     for index in range(0, len(keys), 2):
         row = []
         for key in keys[index:index + 2]:
             label = "🗓 Deadline" if key == "deadline" else FIELDS[key][0]
             value = _has_customer_instructions(project, files) if key == "instructions" else bool(project.get(key))
-            if value:
+            if key in skipped:
+                label = f"🟨 Skipped: {label}"
+            elif value:
                 label = f"✅ {label}"
             row.append(_button(label, f"project:field:{project_id}:{FIELD_CODES[key]}"))
         field_rows.append(row)
@@ -364,7 +419,11 @@ def _project_dashboard_keyboard(
             category = FILE_CATEGORIES[key][0]
             uploaded = any(file.get("category") == category for file in files)
             label = _file_prompt_label(project, key)
-            icon = "✅ " if uploaded else "📎 "
+            skip_key = "instructions" if key == "instructions" else f"file:{key}"
+            if skip_key in skipped:
+                icon = "🟨 Skipped: "
+            else:
+                icon = "✅ " if uploaded else "📎 "
             file_buttons.append(_button(f"{icon}{label}", f"project:file:{project_id}:{key}"))
         file_rows = [file_buttons[index:index + 2] for index in range(0, len(file_buttons), 2)]
         service_type = str(project.get("service_type") or "").upper()
@@ -405,7 +464,13 @@ def _project_dashboard_keyboard(
     return InlineKeyboardMarkup(rows)
 
 
-async def _show_project_dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE, project: dict[str, Any]) -> None:
+async def _show_project_dashboard(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    project: dict[str, Any],
+    *,
+    notice: str | None = None,
+) -> None:
     files = await _repo(context).files(str(project["id"]))
     config = _services(context)["config"]
     project_id = str(project["id"])
@@ -447,6 +512,9 @@ async def _show_project_dashboard(update: Update, context: ContextTypes.DEFAULT_
                 lines.append("Payments are disabled in this demo.")
         if materials:
             lines.append(f"Files: {escape(' · '.join(materials))}")
+        skipped_labels = _skipped_labels(project)
+        if skipped_labels:
+            lines.append("🟨 Skipped: " + escape(", ".join(skipped_labels)))
         if missing:
             lines.append(f"Still needed: {escape(', '.join(missing))}")
         else:
@@ -476,25 +544,36 @@ async def _show_project_dashboard(update: Update, context: ContextTypes.DEFAULT_
                     logger.info("Project dashboard could not load remaining coin balance", extra={"error_type": type(exc).__name__})
             else:
                 lines.append(f"Quotation: {Decimal(str(project['quoted_amount'])):.2f} {escape(str(project.get('quote_currency') or 'ETB'))}")
+    if notice:
+        lines.insert(0, f"✅ {escape(notice)}")
     await _show(update, context, "\n".join(lines), _project_dashboard_keyboard(
         project, files, config.demo_mode, config.system_coin_topup_rate,
     ))
 
 
-async def show_user_projects(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def show_user_projects(update: Update, context: ContextTypes.DEFAULT_TYPE, page: int = 0) -> None:
     user = update.effective_user
     if not user:
         return
     context.user_data.pop("customer_dashboard_pending", None)
     try:
-        projects = await _repo(context).list_for_user(user.id)
+        page = max(0, page)
+        projects, total = await _repo(context).list_for_user(user.id, page=page, page_size=8)
     except Exception as exc:
         logger.warning("Academic project list unavailable", extra={"error_type": type(exc).__name__})
         await _show(update, context,
             "<b>📁 My Projects</b>\nProject records are temporarily unavailable. Confirm migration 007 is applied, then try again.",
             InlineKeyboardMarkup([[_button("Start Writing", "user:write"), _button("Main Dashboard", "user:main")]]))
         return
-    lines = ["<b>📁 My Academic Projects</b>"]
+    page_count = max(1, (total + 7) // 8)
+    clamped_page = max(0, min(page, page_count - 1))
+    if clamped_page != page:
+        page = clamped_page
+        projects, _ = await _repo(context).list_for_user(user.id, page=page, page_size=8)
+    lines = [
+        f"<b>📁 My Academic Projects · {page + 1}/{page_count}</b>",
+        "Drafts are automatically removed after 7 days without activity.",
+    ]
     rows: list[list[InlineKeyboardButton]] = []
     for project in projects:
         title = str(project.get("project_title") or SERVICE_LABELS.get(str(project.get("service_type")), "New project"))
@@ -507,6 +586,13 @@ async def show_user_projects(update: Update, context: ContextTypes.DEFAULT_TYPE)
         [_button("✍️ Create a Project", "user:write")],
         [_button("Main Dashboard", "user:main")],
     ])
+    navigation: list[InlineKeyboardButton] = []
+    if page > 0:
+        navigation.append(_button("‹ Previous", f"project:list:{page - 1}"))
+    if page + 1 < page_count:
+        navigation.append(_button("Next ›", f"project:list:{page + 1}"))
+    if navigation:
+        rows.insert(-2, navigation)
     await _show(update, context, "\n".join(lines), InlineKeyboardMarkup(rows))
 
 
@@ -774,9 +860,20 @@ async def _send_files(
     await _show(update, context, "\n".join(lines), InlineKeyboardMarkup(buttons))
 
 
-async def _admin_queue(update: Update, context: ContextTypes.DEFAULT_TYPE, status: str | None = None) -> None:
-    rows = await _repo(context).list_for_admin(status)
-    lines = ["<b>📋 Academic Projects</b>"]
+async def _admin_queue(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    status: str | None = None,
+    page: int = 0,
+) -> None:
+    page = max(0, page)
+    rows, total = await _repo(context).list_for_admin(status, page=page, page_size=8)
+    page_count = max(1, (total + 7) // 8)
+    clamped_page = max(0, min(page, page_count - 1))
+    if clamped_page != page:
+        page = clamped_page
+        rows, _ = await _repo(context).list_for_admin(status, page=page, page_size=8)
+    lines = [f"<b>📋 Academic Projects · {page + 1}/{page_count}</b>"]
     buttons: list[list[InlineKeyboardButton]] = []
     for project in rows:
         label = str(project.get("project_title") or SERVICE_LABELS.get(str(project.get("service_type")), "New project"))[:32]
@@ -789,6 +886,15 @@ async def _admin_queue(update: Update, context: ContextTypes.DEFAULT_TYPE, statu
         [_button("Submitted", "project:admin:filter:SUBMITTED"), _button("In Progress", "project:admin:filter:IN_PROGRESS")],
         [_button("All projects", "project:admin:list"), _button("Admin Dashboard", "mkt:main")],
     ])
+    navigation: list[InlineKeyboardButton] = []
+    if page > 0:
+        callback = f"project:admin:list:{page - 1}" if not status else f"project:admin:filter:{status}:{page - 1}"
+        navigation.append(_button("‹ Previous", callback))
+    if page + 1 < page_count:
+        callback = f"project:admin:list:{page + 1}" if not status else f"project:admin:filter:{status}:{page + 1}"
+        navigation.append(_button("Next ›", callback))
+    if navigation:
+        buttons.insert(-2, navigation)
     await _show(update, context, "\n".join(lines), InlineKeyboardMarkup(buttons))
 
 
@@ -796,16 +902,22 @@ async def _show_staff_registry(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     page: int = 0,
+    notice: str | None = None,
 ) -> None:
-    staff = await _repo(context).list_staff(active=None)
+    page = max(0, page)
+    staff, total = await _repo(context).list_staff(active=None, page=page, page_size=20)
     page_size = 20
-    page_count = max(1, (len(staff) + page_size - 1) // page_size)
-    page = max(0, min(page, page_count - 1))
-    visible = staff[page * page_size:(page + 1) * page_size]
-    active_count = sum(bool(row.get("active")) for row in staff)
-    lines = ["<b>👩‍💻 Project Staff</b>", f"Active: {active_count} · Registered: {len(staff)}"]
+    page_count = max(1, (total + page_size - 1) // page_size)
+    clamped_page = max(0, min(page, page_count - 1))
+    if clamped_page != page:
+        page = clamped_page
+        staff, _ = await _repo(context).list_staff(active=None, page=page, page_size=20)
+    active_count = await _repo(context).active_staff_count()
+    lines = ["<b>👩‍💻 Project Staff</b>", f"Active: {active_count} · Registered: {total} · Page {page + 1}/{page_count}"]
+    if notice:
+        lines.insert(0, notice)
     buttons: list[list[InlineKeyboardButton]] = []
-    for row in visible:
+    for row in staff:
         staff_id = int(row["telegram_user_id"])
         display_name = str(row.get("display_name") or "").strip() or f"Telegram ID {staff_id}"
         state = "ACTIVE" if row.get("active") else "DISABLED"
@@ -838,38 +950,42 @@ async def _show_staff_offer_picker(
     page: int = 0,
 ) -> None:
     project_id = str(project["id"])
-    staff = await _repo(context).list_staff(active=True)
-    state = context.user_data.get("academic_staff_offer_selection")
-    selected = set(state.get("selected_ids", [])) if isinstance(state, dict) and state.get("project_id") == project_id else set()
-    candidate_ids = [int(row["telegram_user_id"]) for row in staff]
-    context.user_data["academic_staff_offer_selection"] = {
-        "project_id": project_id,
-        "selected_ids": list(selected.intersection(candidate_ids)),
-        "candidate_ids": candidate_ids,
-    }
-    selected = set(context.user_data["academic_staff_offer_selection"]["selected_ids"])
-    if not staff:
+    page = max(0, page)
+    staff, total = await _repo(context).list_staff(active=True, page=page, page_size=20)
+    if total == 0:
         await _show(update, context, "No active staff are registered yet. Register staff from the admin dashboard first.", InlineKeyboardMarkup([
             [_button("👩‍💻 Project Staff", "project:admin:staff")],
             [_button("Back to Project", f"project:admin:open:{project_id}")],
         ]))
         return
     page_size = 20
-    page_count = max(1, (len(staff) + page_size - 1) // page_size)
-    page = max(0, min(page, page_count - 1))
-    visible = staff[page * page_size:(page + 1) * page_size]
+    page_count = max(1, (total + page_size - 1) // page_size)
+    clamped_page = max(0, min(page, page_count - 1))
+    if clamped_page != page:
+        page = clamped_page
+        staff, _ = await _repo(context).list_staff(active=True, page=page, page_size=page_size)
+    state = context.user_data.get("academic_staff_offer_selection")
+    selected = set(state.get("selected_ids", [])) if isinstance(state, dict) and state.get("project_id") == project_id else set()
+    context.user_data["academic_staff_offer_selection"] = {
+        "project_id": project_id,
+        "selected_ids": list(selected),
+    }
+    selected = set(context.user_data["academic_staff_offer_selection"]["selected_ids"])
+    context.user_data["academic_staff_offer_page"] = page
+    page_count = max(1, (total + page_size - 1) // page_size)
+    visible = staff
     lines = [
         f"<b>Offer {escape(str(project.get('project_code') or 'project'))} to staff</b>",
         "Select one or more staff. The first to accept gets the project.",
         f"Selected: {len(selected)} · Page {page + 1}/{page_count}",
     ]
     buttons: list[list[InlineKeyboardButton]] = []
-    for index, row in enumerate(visible, start=page * page_size):
+    for row in visible:
         staff_id = int(row["telegram_user_id"])
         name = str(row.get("display_name") or "").strip() or f"Telegram ID {staff_id}"
         mark = "✅" if staff_id in selected else "⬜"
         lines.append(f"{mark} {escape(name[:100])}")
-        buttons.append([_button(f"{mark} {name}"[:60], f"project:ot:{project_id}:{index}")])
+        buttons.append([_button(f"{mark} {name}"[:60], f"project:ot:{project_id}:{page}:{len(buttons)}")])
     if page > 0 or page + 1 < page_count:
         navigation: list[InlineKeyboardButton] = []
         if page > 0:
@@ -882,15 +998,24 @@ async def _show_staff_offer_picker(
     await _show(update, context, "\n".join(lines), InlineKeyboardMarkup(buttons))
 
 
-async def staff_projects_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def staff_projects_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, page: int | None = None,
+) -> None:
     user = update.effective_user
     if not user or not update.effective_message:
         return
     if not update.effective_chat or update.effective_chat.type != "private":
         await reply_localized(update.effective_message, "For privacy, open your assigned project list in a private chat with this bot.", update.effective_user.id if update.effective_user else None)
         return
-    rows = await _repo(context).list_for_staff(user.id)
-    lines = ["<b>👨‍💻 My Assigned Projects</b>"]
+    page = int(context.user_data.get("academic_staff_projects_page", 0)) if page is None else max(0, page)
+    rows, total = await _repo(context).list_for_staff(user.id, page=page, page_size=8)
+    page_count = max(1, (total + 7) // 8)
+    clamped_page = max(0, min(page, page_count - 1))
+    if clamped_page != page:
+        page = clamped_page
+        rows, _ = await _repo(context).list_for_staff(user.id, page=page, page_size=8)
+    context.user_data["academic_staff_projects_page"] = page
+    lines = [f"<b>👨‍💻 My Assigned Projects · {page + 1}/{page_count}</b>"]
     buttons: list[list[InlineKeyboardButton]] = []
     for project in rows:
         label = str(project.get("project_title") or SERVICE_LABELS.get(str(project.get("service_type")), "Project"))[:30]
@@ -900,13 +1025,19 @@ async def staff_projects_command(update: Update, context: ContextTypes.DEFAULT_T
         lines.append("No active projects are assigned to your Telegram account.")
     if await _repo(context).is_active_staff(user.id):
         buttons.append([_button("📬 Project Offers", "project:staff:offers")])
+    navigation: list[InlineKeyboardButton] = []
+    if page > 0:
+        navigation.append(_button("‹ Previous", f"project:staff:list:{page - 1}"))
+    if page + 1 < page_count:
+        navigation.append(_button("Next ›", f"project:staff:list:{page + 1}"))
+    if navigation:
+        buttons.insert(-1 if buttons else 0, navigation)
     if update.callback_query:
         await _show(update, context, "\n".join(lines), InlineKeyboardMarkup(buttons) if buttons else None)
     else:
         content = translate("\n".join(lines), user.id)
         keyboard = translate_markup(InlineKeyboardMarkup(buttons) if buttons else None, user.id)
-        sent = await update.effective_message.reply_text(content, reply_markup=keyboard, parse_mode="HTML")
-        context.user_data["academic_project_menu"] = (sent.chat_id, sent.message_id)
+        await update.effective_message.reply_text(content, reply_markup=keyboard, parse_mode="HTML")
 
 
 async def staff_offers_command(update: Update, context: ContextTypes.DEFAULT_TYPE, page: int = 0) -> None:
@@ -922,11 +1053,14 @@ async def staff_offers_command(update: Update, context: ContextTypes.DEFAULT_TYP
             [_button("My Assigned Projects", "project:staff:list")],
         ]))
         return
-    offers = await _repo(context).pending_offers_for_staff(user.id)
     page_size = 10
-    page_count = max(1, (len(offers) + page_size - 1) // page_size)
-    page = max(0, min(page, page_count - 1))
-    visible_offers = offers[page * page_size:(page + 1) * page_size]
+    page = max(0, page)
+    visible_offers, total = await _repo(context).pending_offers_for_staff(user.id, page=page, page_size=page_size)
+    page_count = max(1, (total + page_size - 1) // page_size)
+    clamped_page = max(0, min(page, page_count - 1))
+    if clamped_page != page:
+        page = clamped_page
+        visible_offers, _ = await _repo(context).pending_offers_for_staff(user.id, page=page, page_size=page_size)
     lines = [f"<b>📬 Project Offers · {page + 1}/{page_count}</b>"]
     buttons: list[list[InlineKeyboardButton]] = []
     for offer in visible_offers:
@@ -1047,24 +1181,31 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                     _deadline_calendar(project_id, today.year, today.month, today),
                 )
                 return
-            changed = await _repo(context).update_user_fields(project_id, user.id, {"deadline": selected_date.isoformat()})
+            skipped = _skipped_items(project)
+            skipped.discard("deadline")
+            changed = await _repo(context).update_user_fields(project_id, user.id, {
+                "deadline": selected_date.isoformat(), "skipped_fields": sorted(skipped),
+            })
             if changed:
                 await _repo(context).record_event(project_id, user.id, "FIELD_UPDATED", {"field": "deadline"})
-                await _show_project_dashboard(update, context, changed)
+                await _show_project_dashboard(update, context, changed, notice="Deadline saved.")
             return
-        if data == "project:list":
-            await show_user_projects(update, context)
+        if data == "project:list" or data.startswith("project:list:"):
+            await show_user_projects(update, context, int(data.rsplit(":", 1)[1]) if data.count(":") > 1 else 0)
             return
-        if data == "project:admin:list":
+        if data == "project:admin:list" or data.startswith("project:admin:list:"):
             if not admin:
                 await _show(update, context, "This project queue is available to administrators only.", InlineKeyboardMarkup([[_button("Main Dashboard", "user:main")]]))
                 return
-            await _admin_queue(update, context)
+            await _admin_queue(update, context, page=int(data.rsplit(":", 1)[1]) if data.count(":") > 2 else 0)
             return
         if data.startswith("project:admin:filter:"):
             if not admin:
                 return
-            await _admin_queue(update, context, data.rsplit(":", 1)[1])
+            parts = data.split(":")
+            status = parts[3]
+            page = int(parts[4]) if len(parts) > 4 else 0
+            await _admin_queue(update, context, status, page)
             return
         if data == "project:admin:staff":
             if not admin:
@@ -1131,19 +1272,27 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             state = context.user_data.get("academic_staff_offer_selection")
             if not project or project.get("status") != "PAID" or not isinstance(state, dict) or state.get("project_id") != project_id:
                 return
-            index = int(parts[3])
-            staff = await _repo(context).list_staff(active=True)
+            if len(parts) > 4:
+                page, index = int(parts[3]), int(parts[4])
+            else:
+                # Keep old picker buttons usable during a rolling bot restart.
+                legacy_index = max(0, int(parts[3]))
+                page, index = divmod(legacy_index, 20)
+            staff, _ = await _repo(context).list_staff(active=True, page=page, page_size=20)
             if index < 0 or index >= len(staff):
-                await _show_staff_offer_picker(update, context, project)
+                await _show_staff_offer_picker(update, context, project, page)
                 return
             staff_id = int(staff[index]["telegram_user_id"])
+            if not await _repo(context).is_active_staff(staff_id):
+                await _show_staff_offer_picker(update, context, project, page)
+                return
             selected = set(int(value) for value in state.get("selected_ids", []))
             if staff_id in selected:
                 selected.remove(staff_id)
             else:
                 selected.add(staff_id)
             state["selected_ids"] = list(selected)
-            await _show_staff_offer_picker(update, context, project, index // 20)
+            await _show_staff_offer_picker(update, context, project, page)
             return
         if data.startswith("project:op:"):
             project_id = _parse_project_id(parts[2])
@@ -1457,8 +1606,8 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             await _show(update, context, "\n".join(lines), InlineKeyboardMarkup([[_button("Project", f"project:admin:open:{project_id}")]]))
             return
 
-        if data.startswith("project:staff:list"):
-            await staff_projects_command(update, context)
+        if data == "project:staff:list" or data.startswith("project:staff:list:"):
+            await staff_projects_command(update, context, int(data.rsplit(":", 1)[1]) if data.count(":") > 2 else 0)
             return
         if data.startswith("project:staff:open:"):
             project = await _repo(context).get_for_staff(_parse_project_id(parts[3]), user.id)
@@ -1474,6 +1623,33 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 await _send_files(update, context, project, category=None, page=page)
             return
 
+        if data.startswith("project:level:"):
+            project_id, level_code = parts[2], parts[3]
+            project_id = _parse_project_id(project_id)
+            project = await _repo(context).get_for_user(project_id, user.id)
+            if not project or project.get("status") != "DRAFT":
+                await _show(update, context, "This draft is no longer editable.", InlineKeyboardMarkup([[_button("My Projects", "project:list")]]))
+                return
+            if level_code == "other":
+                context.user_data["academic_project_pending"] = {"kind": "field", "project_id": project_id, "field": "academic_level"}
+                rows = [
+                    [_button("🟨 Skip this field", f"project:skip:{project_id}:{FIELD_CODES['academic_level']}")],
+                    [_button("Cancel", f"project:open:{project_id}")],
+                ]
+                await _show(update, context, "Send the academic level you want us to use (up to 100 characters).", InlineKeyboardMarkup(rows))
+                return
+            level = ACADEMIC_LEVELS.get(level_code)
+            if not level:
+                return
+            skipped = _skipped_items(project)
+            skipped.discard("academic_level")
+            changed = await _repo(context).update_user_fields(project_id, user.id, {
+                "academic_level": level, "skipped_fields": sorted(skipped),
+            })
+            if changed:
+                await _repo(context).record_event(project_id, user.id, "FIELD_UPDATED", {"field": "academic_level", "value": level})
+                await _show_project_dashboard(update, context, changed, notice="Academic level saved.")
+            return
         if data.startswith("project:field:"):
             project_id, field_code = parts[2], parts[3]
             field = FIELD_KEYS_BY_CODE.get(field_code, "")
@@ -1482,7 +1658,7 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             if not project or project.get("status") != "DRAFT" or field not in FIELDS:
                 await _show(update, context, "This field can no longer be edited. Open your project list to see the latest status.", InlineKeyboardMarkup([[_button("My Projects", "project:list")]]))
                 return
-            label, limit, required = FIELDS[field]
+            label, limit, _required = FIELDS[field]
             if field == "deadline":
                 today = _local_today(context)
                 await _show(
@@ -1491,10 +1667,21 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                     _deadline_calendar(project_id, today.year, today.month, today),
                 )
                 return
+            if field == "academic_level":
+                rows = [
+                    [_button("📘 Diploma / Certificate", f"project:level:{project_id}:diploma"), _button("🎓 Bachelor's Degree", f"project:level:{project_id}:degree")],
+                    [_button("🎓 Master's Degree", f"project:level:{project_id}:master"), _button("🎓 PhD / Doctorate", f"project:level:{project_id}:phd")],
+                    [_button("Other (send text)", f"project:level:{project_id}:other")],
+                    [_button("🟨 Skip this field", f"project:skip:{project_id}:{FIELD_CODES[field]}")],
+                    [_button("Cancel", f"project:open:{project_id}")],
+                ]
+                await _show(update, context,
+                    f"<b>Choose academic level</b> for <code>{escape(str(project.get('project_code') or ''))}</code>.",
+                    InlineKeyboardMarkup(rows))
+                return
             context.user_data["academic_project_pending"] = {"kind": "field", "project_id": project_id, "field": field}
             rows = []
-            if not required:
-                rows.append([_button("Skip this field", f"project:skip:{project_id}:{FIELD_CODES[field]}")])
+            rows.append([_button("🟨 Skip this field", f"project:skip:{project_id}:{FIELD_CODES[field]}")])
             rows.append([_button("Cancel", f"project:open:{project_id}")])
             hint = "Use YYYY-MM-DD." if field == "deadline" else f"Maximum {limit} characters."
             await _show(update, context, f"Send the <b>{escape(label)}</b> for <code>{escape(str(project['project_code']))}</code>.\n{hint}", InlineKeyboardMarkup(rows))
@@ -1504,14 +1691,35 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             field = FIELD_KEYS_BY_CODE.get(field_code, "")
             project_id = _parse_project_id(project_id)
             project = await _repo(context).get_for_user(project_id, user.id)
-            if project and project.get("status") == "DRAFT" and field in FIELDS and not FIELDS[field][2]:
-                updated = await _repo(context).update_user_fields(project_id, user.id, {field: None})
+            if project and project.get("status") == "DRAFT" and field in _draft_field_keys(project):
+                skipped = _skipped_items(project)
+                skipped.add(field)
+                updated = await _repo(context).update_user_fields(project_id, user.id, {
+                    field: None, "skipped_fields": sorted(skipped),
+                })
                 if updated:
                     await _repo(context).record_event(project_id, user.id, "FIELD_SKIPPED", {"field": field})
                 context.user_data.pop("academic_project_pending", None)
                 project = await _repo(context).get_for_user(project_id, user.id)
                 if project:
                     await _show_project_dashboard(update, context, project)
+            return
+        if data.startswith("project:skipfile:"):
+            project_id, key = parts[2], parts[3]
+            project_id = _parse_project_id(project_id)
+            project = await _repo(context).get_for_user(project_id, user.id)
+            if project and project.get("status") == "DRAFT" and key in _customer_file_keys(project):
+                skipped = _skipped_items(project)
+                skip_key = "instructions" if key == "instructions" else f"file:{key}"
+                skipped.add(skip_key)
+                patch: dict[str, Any] = {"skipped_fields": sorted(skipped)}
+                if key == "instructions":
+                    patch["instructions"] = None
+                updated = await _repo(context).update_user_fields(project_id, user.id, patch)
+                context.user_data.pop("academic_project_pending", None)
+                if updated:
+                    await _repo(context).record_event(project_id, user.id, "FIELD_SKIPPED", {"field": skip_key})
+                    await _show_project_dashboard(update, context, updated)
             return
         if data.startswith("project:file:"):
             project_id, key = parts[2], parts[3]
@@ -1533,9 +1741,16 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             if not allowed:
                 await _show(update, context, "You do not have access to upload to this project category.", InlineKeyboardMarkup([[_button("My Projects", "project:list")]]))
                 return
-            context.user_data["academic_project_pending"] = {"kind": "file", "project_id": project_id, "category": category, "role": role}
+            context.user_data["academic_project_pending"] = {
+                "kind": "file", "project_id": project_id, "category": category, "role": role,
+                "draft": bool(role == "CUSTOMER" and project.get("status") == "DRAFT"),
+            }
             label = _file_prompt_label(project, key) if role == "CUSTOMER" else FILE_CATEGORIES[key][1]
-            await _show(update, context, f"Upload one document or photo for <b>{escape(label)}</b> in project <code>{escape(str(project.get('project_code')))}</code>.", InlineKeyboardMarkup([[_button("Cancel", f"project:open:{project_id}")]]))
+            rows = []
+            if role == "CUSTOMER" and project.get("status") == "DRAFT":
+                rows.append([_button("🟨 Skip this file", f"project:skipfile:{project_id}:{key}")])
+            rows.append([_button("Cancel", f"project:open:{project_id}")])
+            await _show(update, context, f"Upload one document or photo for <b>{escape(label)}</b> in project <code>{escape(str(project.get('project_code')))}</code>.", InlineKeyboardMarkup(rows))
             return
         if data.startswith("project:submit:"):
             project_id = _parse_project_id(parts[2])
@@ -1662,7 +1877,11 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             project, role = await _open_project_for_actor(project_id, update, context)
             if role not in {"ADMIN", "STAFF"} or not project or project.get("status") not in {"ASSIGNED", "IN_PROGRESS"}:
                 return
-            rows = [[_button(f"{value}%", f"project:setprogress:{project_id}:{value}") for value in range(start, start + 4, 10)] for start in range(10, 91, 40)]
+            values = list(range(10, 100, 10))
+            rows = [
+                [_button(f"{value}%", f"project:setprogress:{project_id}:{value}") for value in values[index:index + 4]]
+                for index in range(0, len(values), 4)
+            ]
             rows.append([_button("100% · Send to QC", f"project:setprogress:{project_id}:100")])
             rows.append([_button("Back", f"project:admin:open:{project_id}" if role == "ADMIN" else f"project:staff:open:{project_id}")])
             await _show(update, context, f"<b>Progress · {escape(project['project_code'])}</b>\nCurrent: {int(project.get('progress_percent') or 0)}%\nChoose the new completion percentage.", InlineKeyboardMarkup(rows))
@@ -1675,19 +1894,13 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             project, role = await _open_project_for_actor(project_id, update, context)
             if role not in {"ADMIN", "STAFF"} or not project or project.get("status") not in {"ASSIGNED", "IN_PROGRESS"}:
                 return
-            patch = {"progress_percent": value, "status": "QUALITY_CONTROL" if value == 100 else "IN_PROGRESS"}
-            if role == "ADMIN":
-                changed = await _repo(context).update_admin(project_id, patch, user.id, "PROGRESS_UPDATED", {"progress_percent": value})
-            else:
-                changed = await _repo(context).update_staff(project_id, user.id, patch, "PROGRESS_UPDATED", {"progress_percent": value})
-            if changed:
-                if value == 100:
-                    await _notify_admins(context, f"✅ Project <code>{escape(changed['project_code'])}</code> reached 100% and is ready for quality control.", InlineKeyboardMarkup([[_button("Open Project", f"project:admin:open:{project_id}")]]))
-                await _notify_customer(context, changed, f"Progress update for <b>{escape(changed['project_code'])}</b>: {value}%." + (" It has moved to quality review." if value == 100 else ""))
-                if role == "ADMIN":
-                    await _admin_project_detail(update, context, changed)
-                else:
-                    await _staff_project_detail(update, context, changed)
+            context.user_data["academic_project_pending"] = {
+                "kind": "progress_note", "project_id": project_id, "progress_percent": value, "role": role,
+            }
+            back = f"project:admin:open:{project_id}" if role == "ADMIN" else f"project:staff:open:{project_id}"
+            await _show(update, context,
+                f"Write a clear progress note for <code>{escape(project['project_code'])}</code> (10–2,000 characters). The customer will receive this note with the completion bar.",
+                InlineKeyboardMarkup([[_button("Cancel", back)]]))
             return
         if data.startswith("project:delivery:accept:") or data.startswith("project:delivery:revision:"):
             project_id = _parse_project_id(parts[3])
@@ -1708,7 +1921,7 @@ async def project_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await _show(update, context, "That project action expired. Reopen the project menu and try again.", InlineKeyboardMarkup([[_button("My Projects", "project:list")]]))
     except Exception as exc:
         logger.exception("Academic project action failed", extra={"error_type": type(exc).__name__})
-        message = "The project feature is unavailable. Confirm migrations 007, 008, 012, and 013 have been applied, then try again."
+        message = "The project feature is unavailable. Confirm migrations 007, 008, 012, 013, and 014 have been applied, then try again."
         await _show(update, context, message, InlineKeyboardMarkup([[_button("Main Dashboard", "user:main")]]), parse_mode=None)
 
 
@@ -1722,7 +1935,8 @@ async def project_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return False
     if pending.get("kind") == "quote" and _services(context)["config"].demo_mode:
         context.user_data.pop("academic_project_pending", None)
-        await reply_localized(message, "Project quotations are disabled in this free personal demo.", user.id)
+        await reply_localized(message, "Project quotations are disabled in this free personal demo.", user.id,
+            reply_markup=InlineKeyboardMarkup([[_button("My Projects", "project:list"), _button("Main Dashboard", "user:main")]]))
         return True
     kind = pending.get("kind")
     raw = (message.text or "").strip()
@@ -1736,18 +1950,22 @@ async def project_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
             id_text = id_text.strip()
             display_name = name_text.strip() if separator else ""
             if not id_text.isdigit() or len(id_text) > 19 or not 0 < int(id_text) <= 9_223_372_036_854_775_807:
-                await reply_localized(message, "Send a valid numeric Telegram ID, optionally followed by | and a display name.", user.id)
+                await reply_localized(message, "Send a valid numeric Telegram ID, optionally followed by | and a display name.", user.id,
+                    reply_markup=InlineKeyboardMarkup([[_button("Project Staff", "project:admin:staff")]]))
                 return True
             staff_id = int(id_text)
             if staff_id in _services(context)["config"].admin_ids:
-                await reply_localized(message, "This Telegram account is already an administrator and can take projects directly.", user.id)
+                await reply_localized(message, "This Telegram account is already an administrator and can take projects directly.", user.id,
+                    reply_markup=InlineKeyboardMarkup([[_button("Project Staff", "project:admin:staff")]]))
                 return True
             if len(display_name) > 120:
-                await reply_localized(message, "Keep the staff display name under 120 characters.", user.id)
+                await reply_localized(message, "Keep the staff display name under 120 characters.", user.id,
+                    reply_markup=InlineKeyboardMarkup([[_button("Project Staff", "project:admin:staff")]]))
                 return True
             saved = await _repo(context).register_staff(staff_id, display_name, user.id)
             if not saved:
-                await reply_localized(message, "Staff registration could not be saved. Please retry.", user.id)
+                await reply_localized(message, "Staff registration could not be saved. Please retry.", user.id,
+                    reply_markup=InlineKeyboardMarkup([[_button("Project Staff", "project:admin:staff")]]))
                 return True
             context.user_data.pop("academic_project_pending", None)
             try:
@@ -1758,8 +1976,7 @@ async def project_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 notice = f"Registered staff <code>{staff_id}</code>. They were sent the staff instructions."
             except TelegramError:
                 notice = f"Registered staff <code>{staff_id}</code>. Ask them to open this bot with /start before you send project offers."
-            await reply_localized(message, notice, user.id)
-            await _show_staff_registry(update, context)
+            await _show_staff_registry(update, context, notice=notice)
             return True
         if kind == "field":
             field = str(pending.get("field") or "")
@@ -1769,7 +1986,8 @@ async def project_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
             project = await _repo(context).get_for_user(project_id, user.id)
             if not project or project.get("status") != "DRAFT":
                 context.user_data.pop("academic_project_pending", None)
-                await reply_localized(message, "This draft is no longer editable.", user.id)
+                await reply_localized(message, "This draft is no longer editable.", user.id,
+                    reply_markup=InlineKeyboardMarkup([[_button("My Projects", "project:list")]]))
                 return True
             _label, limit, _required = FIELDS[field]
             if field == "deadline":
@@ -1781,17 +1999,66 @@ async def project_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 )
                 return True
             if not raw:
-                await reply_localized(message, "Send a value, or use Skip this field in the project menu.", user.id)
+                await reply_localized(message, "Send a value, or use Skip this field below.", user.id,
+                    reply_markup=InlineKeyboardMarkup([[
+                        _button("🟨 Skip this field", f"project:skip:{project_id}:{FIELD_CODES[field]}")
+                    ], [_button("Cancel", f"project:open:{project_id}")]]))
                 return True
             if len(raw) > limit:
-                await reply_localized(message, f"Please keep this field under {limit} characters.", user.id)
+                await reply_localized(message, f"Please keep this field under {limit} characters.", user.id,
+                    reply_markup=InlineKeyboardMarkup([[
+                        _button("🟨 Skip this field", f"project:skip:{project_id}:{FIELD_CODES[field]}")
+                    ], [_button("Cancel", f"project:open:{project_id}")]]))
                 return True
             value: Any = raw
-            changed = await _repo(context).update_user_fields(project_id, user.id, {field: value})
+            skipped = _skipped_items(project)
+            skipped.discard(field)
+            changed = await _repo(context).update_user_fields(project_id, user.id, {
+                field: value, "skipped_fields": sorted(skipped),
+            })
             context.user_data.pop("academic_project_pending", None)
             if changed:
                 await _repo(context).record_event(project_id, user.id, "FIELD_UPDATED", {"field": field})
-                await _show_project_dashboard(update, context, changed)
+                await _show_project_dashboard(update, context, changed, notice=f"{FIELDS[field][0]} saved.")
+            return True
+        if kind == "progress_note":
+            role = str(pending.get("role") or "")
+            value = int(pending.get("progress_percent") or 0)
+            if role not in {"ADMIN", "STAFF"} or not 10 <= value <= 100 or value % 10:
+                context.user_data.pop("academic_project_pending", None)
+                return True
+            if len(raw) < 10 or len(raw) > 2000:
+                back = f"project:admin:open:{project_id}" if role == "ADMIN" else f"project:staff:open:{project_id}"
+                await reply_localized(message, "Please send a detailed progress note in 10–2,000 characters.", user.id,
+                    reply_markup=InlineKeyboardMarkup([[_button("Cancel", back)]]))
+                return True
+            project = await _repo(context).get_for_admin(project_id) if role == "ADMIN" else await _repo(context).get_for_staff(project_id, user.id)
+            if not project or project.get("status") not in {"ASSIGNED", "IN_PROGRESS"}:
+                context.user_data.pop("academic_project_pending", None)
+                await reply_localized(message, "This project is no longer accepting progress updates.", user.id,
+                    reply_markup=InlineKeyboardMarkup([[_button("My Projects", "project:list")]]))
+                return True
+            patch = {"progress_percent": value, "status": "QUALITY_CONTROL" if value == 100 else "IN_PROGRESS"}
+            details = {"progress_percent": value, "note": raw}
+            if role == "ADMIN":
+                changed = await _repo(context).update_admin(project_id, patch, user.id, "PROGRESS_UPDATED", details)
+            else:
+                changed = await _repo(context).update_staff(project_id, user.id, patch, "PROGRESS_UPDATED", details)
+            context.user_data.pop("academic_project_pending", None)
+            if changed:
+                if value == 100:
+                    await _notify_admins(context,
+                        f"✅ Project <code>{escape(changed['project_code'])}</code> reached 100% and is ready for quality control.\n{escape(raw)}",
+                        InlineKeyboardMarkup([[_button("Open Project", f"project:admin:open:{project_id}")]]))
+                progress_keyboard = InlineKeyboardMarkup([[
+                    _button("📋 View Project", f"project:open:{project_id}"),
+                    _button("📁 My Projects", "project:list"),
+                ]])
+                await _notify_customer(context, changed, _customer_progress_notice(changed, value, raw), progress_keyboard)
+                if role == "ADMIN":
+                    await _admin_project_detail(update, context, changed)
+                else:
+                    await _staff_project_detail(update, context, changed)
             return True
         if kind == "quote":
             if user.id not in _services(context)["config"].admin_ids:
@@ -1799,12 +2066,14 @@ async def project_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 return True
             value = Decimal(raw)
             if not value.is_finite() or value <= 0 or value > Decimal("9999999999.99") or value.as_tuple().exponent < -2:
-                await reply_localized(message, "Enter a positive quotation amount with at most two decimal places, such as 1250 or 1250.50.", user.id)
+                await reply_localized(message, "Enter a positive quotation amount with at most two decimal places, such as 1250 or 1250.50.", user.id,
+                    reply_markup=InlineKeyboardMarkup([[_button("Project", f"project:admin:open:{project_id}")]]))
                 return True
             project = await _repo(context).get_for_admin(project_id)
             if not project or project.get("status") not in {"SUBMITTED", "UNDER_REVIEW"}:
                 context.user_data.pop("academic_project_pending", None)
-                await reply_localized(message, "This project is no longer eligible for a quotation.", user.id)
+                await reply_localized(message, "This project is no longer eligible for a quotation.", user.id,
+                    reply_markup=InlineKeyboardMarkup([[_button("Project Queue", "project:admin:list")]]))
                 return True
             changed = await _repo(context).update_admin(project_id, {
                 "status": "QUOTED", "quoted_amount": str(value), "quote_currency": "ETB",
@@ -1824,13 +2093,15 @@ async def project_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 context.user_data.pop("academic_project_pending", None)
                 return True
             if not raw.isdigit() or len(raw) > 19 or not 0 < int(raw) <= 9_223_372_036_854_775_807:
-                await reply_localized(message, "Send a valid numeric Telegram user ID.", user.id)
+                await reply_localized(message, "Send a valid numeric Telegram user ID.", user.id,
+                    reply_markup=InlineKeyboardMarkup([[_button("Project", f"project:admin:open:{project_id}")]]))
                 return True
             staff_id = int(raw)
             project = await _repo(context).get_for_admin(project_id)
             if not project or project.get("status") not in {"ASSIGNED", "IN_PROGRESS", "REVISION_REQUESTED"}:
                 context.user_data.pop("academic_project_pending", None)
-                await reply_localized(message, "This project is not available for manual reassignment. Offer an unassigned paid project to registered staff first.", user.id)
+                await reply_localized(message, "This project is not available for manual reassignment. Offer an unassigned paid project to registered staff first.", user.id,
+                    reply_markup=InlineKeyboardMarkup([[_button("Project Queue", "project:admin:list")]]))
                 return True
             assigned_status = "IN_PROGRESS" if project.get("status") == "REVISION_REQUESTED" else "ASSIGNED"
             assignment_patch = {"status": assigned_status, "assigned_staff_telegram_user_id": staff_id}
@@ -1856,9 +2127,12 @@ async def project_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
             project = await _repo(context).get_for_user(project_id, user.id)
             if not project or project.get("status") != "DELIVERED":
                 context.user_data.pop("academic_project_pending", None)
+                await reply_localized(message, "This project is no longer available for a revision request.", user.id,
+                    reply_markup=InlineKeyboardMarkup([[_button("My Projects", "project:list")]]))
                 return True
             if not 2 <= len(raw) <= 2000:
-                await reply_localized(message, "Please describe the requested changes in 2–2,000 characters.", user.id)
+                await reply_localized(message, "Please describe the requested changes in 2–2,000 characters.", user.id,
+                    reply_markup=InlineKeyboardMarkup([[_button("Cancel", f"project:open:{project_id}")]]))
                 return True
             changed = await _repo(context).update_admin(project_id, {"status": "REVISION_REQUESTED"}, user.id, "REVISION_REQUESTED", {"description": raw})
             context.user_data.pop("academic_project_pending", None)
@@ -1867,7 +2141,9 @@ async def project_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 await _show(update, context, f"Your revision request for <b>{escape(changed['project_code'])}</b> was sent to the team.", InlineKeyboardMarkup([[_button("My Projects", "project:list")]]))
             return True
     except (InvalidOperation, ValueError):
-        await reply_localized(message, "That value could not be saved. Please check it and try again.", user.id)
+        await reply_localized(message, "That value could not be saved. Please check it and try again.", user.id,
+            reply_markup=InlineKeyboardMarkup([[_button("Return to Project", f"project:open:{project_id}")]]) if project_id else
+            InlineKeyboardMarkup([[_button("My Projects", "project:list")]]))
         return True
     except Exception as exc:
         logger.warning("Academic project text action failed", extra={"error_type": type(exc).__name__})
@@ -1886,6 +2162,23 @@ def _attachment(message: Any) -> tuple[str, str, str, int | None, str, str] | No
     return None
 
 
+def _file_retry_keyboard(pending: dict[str, Any]) -> InlineKeyboardMarkup:
+    project_id = str(pending.get("project_id") or "")
+    role = str(pending.get("role") or "")
+    category = str(pending.get("category") or "")
+    rows: list[list[InlineKeyboardButton]] = []
+    if role == "CUSTOMER" and pending.get("draft"):
+        key = {
+            "CUSTOMER_INSTRUCTIONS": "instructions",
+            "SUPPORTING_MATERIALS": "supporting",
+            "RESEARCH_DATA": "research",
+        }.get(category)
+        if key:
+            rows.append([_button("🟨 Skip this file", f"project:skipfile:{project_id}:{key}")])
+    rows.append([_button("Cancel", f"project:open:{project_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
 async def project_file_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     pending = context.user_data.get("academic_project_pending")
     message = update.effective_message
@@ -1896,11 +2189,13 @@ async def project_file_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
     attachment = _attachment(message)
     if not attachment:
-        await reply_localized(message, "Send one document or photo, or cancel from the project menu.", user.id)
+        await reply_localized(message, "Send one document or photo, or choose an option below.", user.id,
+            reply_markup=_file_retry_keyboard(pending))
         return
     file_id, unique_id, file_name, size, mime_type, media_type = attachment
     if size and size > 20 * 1024 * 1024:
-        await reply_localized(message, "This file is over 20 MB. Send a smaller copy.", user.id)
+        await reply_localized(message, "This file is over 20 MB. Send a smaller copy, or choose an option below.", user.id,
+            reply_markup=_file_retry_keyboard(pending))
         return
     project_id = str(pending.get("project_id") or "")
     category = str(pending.get("category") or "")
@@ -1908,11 +2203,13 @@ async def project_file_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
     project, actual_role = await _open_project_for_actor(project_id, update, context)
     if not project or actual_role != role or category not in {v[0] for v in FILE_CATEGORIES.values()}:
         context.user_data.pop("academic_project_pending", None)
-        await reply_localized(message, "This project upload is no longer authorized. Reopen the project to continue.", user.id)
+        await reply_localized(message, "This project upload is no longer authorized. Reopen the project to continue.", user.id,
+            reply_markup=InlineKeyboardMarkup([[_button("My Projects", "project:list")]]))
         return
     storage_channel = _services(context)["config"].project_storage_channel_id.strip()
     if not storage_channel:
-        await reply_localized(message, "Project file storage is not configured yet. Please contact support before retrying.", user.id)
+        await reply_localized(message, "Project file storage is not configured yet. Please contact support before retrying.", user.id,
+            reply_markup=_file_retry_keyboard(pending))
         return
     storage_channel_id: int | None = None
     storage_message_id: int | None = None
@@ -1920,7 +2217,8 @@ async def project_file_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
         storage_chat: int | str = int(storage_channel) if storage_channel.lstrip("-").isdigit() else storage_channel
         channel_chat = await context.bot.get_chat(storage_chat)
         if str(channel_chat.type) != "channel":
-            await reply_localized(message, "The configured project file destination is not a Telegram channel. Please contact support.", user.id)
+            await reply_localized(message, "The configured project file destination is not a Telegram channel. Please contact support.", user.id,
+                reply_markup=_file_retry_keyboard(pending))
             return
         caption = (
             f"PROJECT: {project['project_code']}\nCATEGORY: {category}\nFILE: {file_name[:180]}\n"
@@ -1933,7 +2231,8 @@ async def project_file_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
         storage_message_id = int(copied.message_id)
     except TelegramError as exc:
         logger.warning("Project file could not be copied to the configured storage channel", extra={"error_type": type(exc).__name__})
-        await reply_localized(message, "Telegram could not store this file in the project channel. Check the file and try again shortly.", user.id)
+        await reply_localized(message, "Telegram could not store this file in the project channel. Check the file and try again shortly.", user.id,
+            reply_markup=_file_retry_keyboard(pending))
         return
     row = {
         "project_id": project_id,
@@ -1958,30 +2257,43 @@ async def project_file_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await _repo(context).record_event(project_id, user.id, "FILE_UPLOADED", {"category": category, "file_name": file_name[:180]})
     except Exception as exc:
         logger.warning("Academic project file record failed", extra={"error_type": type(exc).__name__})
-        await reply_localized(message, "The project file could not be recorded. Please retry the upload.", user.id)
+        await reply_localized(message, "The project file could not be recorded. Please retry the upload.", user.id,
+            reply_markup=_file_retry_keyboard(pending))
         return
     context.user_data.pop("academic_project_pending", None)
+    if role == "CUSTOMER" and project.get("status") == "DRAFT":
+        skipped = _skipped_items(project)
+        skip_key = "instructions" if category == "CUSTOMER_INSTRUCTIONS" else {
+            "SUPPORTING_MATERIALS": "file:supporting",
+            "RESEARCH_DATA": "file:research",
+        }.get(category)
+        if skip_key:
+            skipped.discard(skip_key)
+            project = await _repo(context).update_user_fields(project_id, user.id, {
+                "skipped_fields": sorted(skipped),
+            }) or project
     if role == "CUSTOMER" and project.get("status") not in {"DRAFT", "CANCELLED"}:
         await _notify_admins(context, f"📎 New customer file for <code>{escape(project['project_code'])}</code>: {escape(file_name[:160])} ({escape(_file_category_label(project, category))}).", InlineKeyboardMarkup([[_button("Open Project", f"project:admin:open:{project_id}"), _button("View Files", f"project:admin:files:{project_id}")]]))
     elif role == "STAFF":
         await _notify_admins(context, f"📎 Staff uploaded a working file for <code>{escape(project['project_code'])}</code>: {escape(file_name[:160])}.", InlineKeyboardMarkup([[_button("Open Project", f"project:admin:open:{project_id}")]]))
     if role == "ADMIN":
         project = await _repo(context).get_for_admin(project_id)
-        await reply_localized(message, f"Saved {file_name} to {escape(category.replace('_', ' ').title())}.", user.id)
         if project:
             files = await _repo(context).files(project_id)
-            await _show(update, context, _detail_text(project, files), _status_keyboard(project, "ADMIN", _services(context)["config"].demo_mode))
+            await _show(update, context,
+                f"✅ Saved {escape(file_name)} to {escape(category.replace('_', ' ').title())}.\n\n" + _detail_text(project, files),
+                _status_keyboard(project, "ADMIN", _services(context)["config"].demo_mode))
     elif role == "STAFF":
         project = await _repo(context).get_for_staff(project_id, user.id)
-        await reply_localized(message, f"Saved {file_name} to {escape(category.replace('_', ' ').title())}.", user.id)
         if project:
             files = await _repo(context).files(project_id)
-            await _show(update, context, _detail_text(project, files), _status_keyboard(project, "STAFF", _services(context)["config"].demo_mode))
+            await _show(update, context,
+                f"✅ Saved {escape(file_name)} to {escape(category.replace('_', ' ').title())}.\n\n" + _detail_text(project, files),
+                _status_keyboard(project, "STAFF", _services(context)["config"].demo_mode))
     else:
         project = await _repo(context).get_for_user(project_id, user.id)
-        await reply_localized(message, f"File received: {file_name}. It has been linked to project {escape(project['project_code']) if project else ''}.", user.id)
         if project:
-            await _show_project_dashboard(update, context, project)
+            await _show_project_dashboard(update, context, project, notice=f"File received: {file_name}.")
 
 
 def register_academic_project_handlers(application: Application) -> None:

@@ -42,27 +42,42 @@ class AcademicProjectRepository:
             self.db.client.table("academic_projects").select("*").eq("id", project_id).limit(1)
         ))
 
-    async def list_for_user(self, telegram_user_id: int, limit: int = 20) -> list[dict[str, Any]]:
-        return result_rows(await self.db.execute(
-            self.db.client.table("academic_projects").select("id,project_code,service_type,project_title,status,progress_percent,deadline,created_at")
-            .eq("telegram_user_id", telegram_user_id).order("created_at", desc=True).limit(max(1, min(limit, 50)))
-        ))
+    async def list_for_user(
+        self, telegram_user_id: int, page: int = 0, page_size: int = 8,
+    ) -> tuple[list[dict[str, Any]], int]:
+        result = await self.db.execute(
+            self.db.client.table("academic_projects")
+            .select("id,project_code,service_type,project_title,status,progress_percent,deadline,created_at", count="exact")
+            .eq("telegram_user_id", telegram_user_id).order("created_at", desc=True)
+            .range(max(0, page) * page_size, max(0, page) * page_size + page_size - 1)
+        )
+        return result_rows(result), int(getattr(result, "count", 0) or 0)
 
-    async def list_for_staff(self, telegram_user_id: int, limit: int = 30) -> list[dict[str, Any]]:
-        rows = result_rows(await self.db.execute(
-            self.db.client.table("academic_projects").select("id,project_code,service_type,project_title,status,progress_percent,deadline,created_at")
+    async def list_for_staff(
+        self, telegram_user_id: int, page: int = 0, page_size: int = 8,
+    ) -> tuple[list[dict[str, Any]], int]:
+        result = await self.db.execute(
+            self.db.client.table("academic_projects")
+            .select("id,project_code,service_type,project_title,status,progress_percent,deadline,created_at", count="exact")
             .eq("assigned_staff_telegram_user_id", telegram_user_id)
-            .order("updated_at", desc=True).limit(max(1, min(limit, 50)))
-        ))
-        return [row for row in rows if row.get("status") not in {"COMPLETED", "CANCELLED"}][:max(1, min(limit, 50))]
+            .neq("status", "COMPLETED").neq("status", "CANCELLED")
+            .order("updated_at", desc=True)
+            .range(max(0, page) * page_size, max(0, page) * page_size + page_size - 1)
+        )
+        return result_rows(result), int(getattr(result, "count", 0) or 0)
 
-    async def list_for_admin(self, status: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+    async def list_for_admin(
+        self, status: str | None = None, page: int = 0, page_size: int = 8,
+    ) -> tuple[list[dict[str, Any]], int]:
         query = self.db.client.table("academic_projects").select(
-            "id,project_code,service_type,project_title,status,progress_percent,deadline,telegram_user_id,assigned_staff_telegram_user_id,created_at"
+            "id,project_code,service_type,project_title,status,progress_percent,deadline,telegram_user_id,assigned_staff_telegram_user_id,created_at",
+            count="exact",
         )
         if status:
             query = query.eq("status", status)
-        return result_rows(await self.db.execute(query.order("created_at", desc=True).limit(max(1, min(limit, 50)))))
+        result = await self.db.execute(query.order("created_at", desc=True)
+            .range(max(0, page) * page_size, max(0, page) * page_size + page_size - 1))
+        return result_rows(result), int(getattr(result, "count", 0) or 0)
 
     async def register_staff(self, telegram_user_id: int, display_name: str, registered_by: int) -> dict[str, Any] | None:
         return result_one(await self.db.execute(
@@ -75,15 +90,24 @@ class AcademicProjectRepository:
             }, on_conflict="telegram_user_id").select("*")
         ))
 
-    async def list_staff(self, active: bool | None = True, limit: int = 100) -> list[dict[str, Any]]:
+    async def list_staff(
+        self, active: bool | None = True, page: int = 0, page_size: int = 20,
+    ) -> tuple[list[dict[str, Any]], int]:
         query = self.db.client.table("academic_project_staff").select(
-            "telegram_user_id,display_name,active,created_at"
+            "telegram_user_id,display_name,active,created_at", count="exact"
         )
         if active is not None:
             query = query.eq("active", active)
-        return result_rows(await self.db.execute(
-            query.order("created_at", desc=False).limit(max(1, min(limit, 200)))
-        ))
+        result = await self.db.execute(query.order("created_at", desc=False)
+            .range(max(0, page) * page_size, max(0, page) * page_size + page_size - 1))
+        return result_rows(result), int(getattr(result, "count", 0) or 0)
+
+    async def active_staff_count(self) -> int:
+        result = await self.db.execute(
+            self.db.client.table("academic_project_staff").select("telegram_user_id", count="exact")
+            .eq("active", True).limit(1)
+        )
+        return int(getattr(result, "count", 0) or 0)
 
     async def set_staff_active(self, telegram_user_id: int, active: bool) -> dict[str, Any] | None:
         return result_one(await self.db.execute(
@@ -99,13 +123,17 @@ class AcademicProjectRepository:
         ))
         return bool(row)
 
-    async def pending_offers_for_staff(self, telegram_user_id: int, limit: int = 50) -> list[dict[str, Any]]:
-        return result_rows(await self.db.execute(
+    async def pending_offers_for_staff(
+        self, telegram_user_id: int, page: int = 0, page_size: int = 10,
+    ) -> tuple[list[dict[str, Any]], int]:
+        result = await self.db.execute(
             self.db.client.table("academic_project_staff_offers")
-            .select("project_id,offered_at")
+            .select("project_id,offered_at", count="exact")
             .eq("staff_telegram_user_id", telegram_user_id).eq("status", "PENDING")
-            .order("offered_at", desc=True).limit(max(1, min(limit, 100)))
-        ))
+            .order("offered_at", desc=True)
+            .range(max(0, page) * page_size, max(0, page) * page_size + page_size - 1)
+        )
+        return result_rows(result), int(getattr(result, "count", 0) or 0)
 
     async def offer_to_staff(self, project_id: str, admin_id: int, staff_ids: list[int]) -> dict[str, Any]:
         return result_one(await self.db.rpc("offer_academic_project_to_staff", {
